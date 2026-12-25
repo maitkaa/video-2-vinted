@@ -4,11 +4,14 @@ import path from "node:path";
 import { ExtractOptionsSchema, type ExtractOptions, type ExtractOptionsInput, type Frame } from "../types/index.js";
 import { AppError } from "../util/errors.js";
 import { mapLimit, shortId } from "../util/misc.js";
-import { ffmpegBin, run } from "./ffmpeg.js";
-import { segmentStable, splitRawFrames, type StableSegment } from "./motion.js";
+import { FrameAssembler, ffmpegBin, run, runStreaming } from "./ffmpeg.js";
+import { StreamingSegmenter, type SegmenterStats, type StableSegment } from "./motion.js";
 import { probeVideo, type ProbeResult } from "./probe.js";
 import { laplacianVariance } from "./sharpness.js";
 import { extractLabelCrops, processFrame } from "./enhance.js";
+import { pickSharpest } from "./select.js";
+
+export { pickSharpest };
 
 function scaledSize(srcW: number, srcH: number, width: number): { width: number; height: number } {
   const w = Math.max(2, Math.round(width / 2) * 2);
@@ -16,12 +19,8 @@ function scaledSize(srcW: number, srcH: number, width: number): { width: number;
   return { width: w, height: h };
 }
 
-/** Decode the video at `fps` into small grayscale frames (kept in memory). */
-export async function sampleGrayFrames(
-  file: string,
-  { fps, width, height }: { fps: number; width: number; height: number },
-): Promise<Uint8Array[]> {
-  const { stdout } = await run(ffmpegBin(), [
+function grayArgs(file: string, fps: number, width: number, height: number): string[] {
+  return [
     "-v", "error",
     "-nostdin",
     "-i", file,
@@ -29,8 +28,29 @@ export async function sampleGrayFrames(
     "-vf", `fps=${fps},scale=${width}:${height}:flags=area,format=gray`,
     "-f", "rawvideo",
     "pipe:1",
-  ]);
-  return splitRawFrames(stdout, width, height);
+  ];
+}
+
+/**
+ * Decode the video at `fps` into small grayscale frames and hand each one to `onFrame` as soon as it is
+ * complete. ffmpeg's stdout is consumed chunk by chunk (no whole-output buffer, no size limit), so memory
+ * does not grow with video length. Returns the number of frames emitted.
+ */
+export async function streamGrayFrames(
+  file: string,
+  { fps, width, height }: { fps: number; width: number; height: number },
+  onFrame: (frame: Uint8Array, index: number) => void,
+): Promise<number> {
+  const assembler = new FrameAssembler(width * height, onFrame);
+  await runStreaming(ffmpegBin(), grayArgs(file, fps, width, height), (chunk) => assembler.push(chunk));
+  return assembler.count;
+}
+
+/** Decode the video at `fps` into small grayscale frames, collected in memory (short clips / tests only). */
+export async function sampleGrayFrames(file: string, dims: { fps: number; width: number; height: number }): Promise<Uint8Array[]> {
+  const frames: Uint8Array[] = [];
+  await streamGrayFrames(file, dims, (f) => frames.push(f));
+  return frames;
 }
 
 /**
@@ -74,6 +94,7 @@ export interface ExtractResult {
   options: ExtractOptions;
   segments: StableSegment[];
   items: ExtractedItem[];
+  motionStats: SegmenterStats;
 }
 
 export function candidateTimestamps(seg: { startSec: number; endSec: number }, count: number, sampleFps: number, durationSec: number): number[] {
@@ -90,6 +111,8 @@ export interface VideoAnalysis {
   probe: ProbeResult;
   options: ExtractOptions;
   segments: StableSegment[];
+  /** Streaming motion-analysis stats (sample count, peak retained frames, whether the budget was hit). */
+  motionStats: SegmenterStats;
 }
 
 /** Steps 1–2: ffprobe metadata + motion analysis → stable segments. */
@@ -99,11 +122,14 @@ export async function analyzeVideo(file: string, input: ExtractOptionsInput = {}
   const probe = await probeVideo(file);
   const analysis = scaledSize(probe.width, probe.height, Math.min(options.analysisWidth, probe.width));
   onProgress?.(`Probed ${path.basename(file)}: ${probe.durationSec.toFixed(1)}s, ${probe.width}x${probe.height} @ ${probe.fps.toFixed(2)} fps`);
-  const gray = await sampleGrayFrames(file, { fps: options.sampleFps, ...analysis });
-  if (gray.length < 2) throw new AppError("Video is too short to analyze", 400, "invalid_video");
-  const segments = segmentStable(gray, options);
-  onProgress?.(`Motion analysis: ${gray.length} samples → ${segments.length} stable segment(s)`);
-  return { probe, options, segments };
+  // Streamed: motion is computed frame by frame; only the previous frame and a bounded window are kept.
+  const segmenter = new StreamingSegmenter(options);
+  const samples = await streamGrayFrames(file, { fps: options.sampleFps, ...analysis }, (frame) => segmenter.push(frame));
+  if (samples < 2) throw new AppError("Video is too short to analyze", 400, "invalid_video");
+  const segments = segmenter.finish();
+  const motionStats = segmenter.stats;
+  onProgress?.(`Motion analysis: ${samples} samples → ${segments.length} stable segment(s)${motionStats.decimated ? " (long still/motion window thinned to stay within memory budget)" : ""}`);
+  return { probe, options, segments, motionStats };
 }
 
 /**
@@ -181,7 +207,7 @@ export async function extractItems(
   input: ExtractOptionsInput = {},
   onProgress?: (msg: string) => void,
 ): Promise<ExtractResult> {
-  const { probe, options, segments } = await analyzeVideo(file, input, onProgress);
+  const { probe, options, segments, motionStats } = await analyzeVideo(file, input, onProgress);
   await mkdir(framesDir, { recursive: true });
   const items: ExtractedItem[] = [];
   for (const [segIndex, seg] of segments.entries()) {
@@ -195,28 +221,7 @@ export async function extractItems(
         `${processed ? `, ${processed} enhanced` : ""}${labels ? `, ${labels} label crop(s)` : ""}`,
     );
   }
-  return { probe, options, segments, items };
-}
-
-/**
- * Keep the `count` sharpest candidates, preferring temporal spread among near-best frames:
- * pass 1 takes sharp candidates (>= 60% of the best) that are at least `minGapSec` apart,
- * pass 2 fills any remaining slots purely by sharpness. Result is sorted sharpest-first.
- */
-export function pickSharpest<T extends { t: number; sharpness: number }>(candidates: readonly T[], count: number, minGapSec: number): T[] {
-  const sorted = [...candidates].sort((a, b) => b.sharpness - a.sharpness || a.t - b.t);
-  const best = sorted[0]?.sharpness ?? 0;
-  const picked: T[] = [];
-  for (const c of sorted) {
-    if (picked.length >= count) break;
-    if (c.sharpness < best * 0.6) break;
-    if (picked.every((p) => Math.abs(p.t - c.t) >= minGapSec)) picked.push(c);
-  }
-  for (const c of sorted) {
-    if (picked.length >= count) break;
-    if (!picked.includes(c)) picked.push(c);
-  }
-  return picked.sort((a, b) => b.sharpness - a.sharpness || a.t - b.t);
+  return { probe, options, segments, items, motionStats };
 }
 
 function round3(n: number): number {

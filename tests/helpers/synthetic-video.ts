@@ -6,6 +6,8 @@ export interface SyntheticVideoOptions {
   height?: number;
   fps?: number;
   holdSec?: number;
+  /** Per-scene hold durations (seconds), overriding `holdSec` (e.g. one long stationary item). */
+  holdSecs?: number[];
   transitionSec?: number;
   /** Seconds of slight defocus (gaussian blur) at the start of each hold, like autofocus hunting. */
   blurLeadSec?: number;
@@ -57,15 +59,16 @@ export function generateSyntheticItemsVideo(outDir: string, opts: SyntheticVideo
   };
   addTransition();
   const scenes = opts.scenes ?? ITEMS;
-  for (const item of scenes) {
+  for (const [k, item] of scenes.entries()) {
+    const hold = opts.holdSecs?.[k] ?? holdSec;
     const src = (d: number, extra = "") =>
       typeof item === "string"
         ? `nullsrc=s=${width}x${height}:r=${fps}:d=${d},${item}${extra ? `,${extra}` : ""}`
         : tabletopGraph({ width, height, ...item }, d, fps, extra);
     if (blurLeadSec > 0) inputs.push("-f", "lavfi", "-i", src(blurLeadSec, "gblur=sigma=1.5"));
-    inputs.push("-f", "lavfi", "-i", src(holdSec - blurLeadSec));
-    timeline.push({ startSec: t, endSec: t + holdSec, sharpFromSec: t + blurLeadSec });
-    t += holdSec;
+    inputs.push("-f", "lavfi", "-i", src(hold - blurLeadSec));
+    timeline.push({ startSec: t, endSec: t + hold, sharpFromSec: t + blurLeadSec });
+    t += hold;
     addTransition();
   }
   const n = inputs.filter((a) => a === "-i").length;
