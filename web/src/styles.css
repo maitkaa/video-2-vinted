@@ -635,3 +635,12 @@ details summary {
 .badge.be-failed {
   background: color-mix(in srgb, var(--bad) 18%, transparent);
 }
+.photo-count {
+  margin: 0 0 6px;
+  font-size: 0.8rem;
+  color: var(--muted, #888);
+}
+.photo-count.over {
+  color: var(--warn);
+  font-weight: 600;
+}

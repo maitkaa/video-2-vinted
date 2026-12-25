@@ -1,4 +1,4 @@
-import type { ExtractOptions } from "./api";
+import { PHOTO_CAP, type ExtractOptions } from "./api";
 
 /** The subset of extraction options exposed in the UI. */
 export type UiExtractOptions = Pick<
@@ -9,7 +9,7 @@ export type UiExtractOptions = Pick<
 export const DEFAULT_UI_OPTIONS: UiExtractOptions = {
   minStableSec: 1.5,
   motionThreshold: 0.06,
-  maxFrames: 4,
+  maxFrames: PHOTO_CAP.default,
   sampleFps: 4,
   crop: true,
   straighten: true,
@@ -57,9 +57,16 @@ export function ExtractOptionsFields({ value, onChange, photosOnly = false }: Pr
           </label>
         </>
       )}
-      <label>
-        Frames per item
-        <input type="number" min="1" max="10" value={value.maxFrames} onChange={(e) => set("maxFrames", Number(e.target.value))} />
+      <label title={`The sharpest N frames are kept per item, and an item never has more than N listing photos selected (merge, re-extract, selection, export and listing all respect it). 1–${PHOTO_CAP.max} (Vinted's limit is ${PHOTO_CAP.max}). Label crops don't count unless you select one as a photo.`}>
+        Max photos per item
+        <input
+          type="number"
+          min="1"
+          max={PHOTO_CAP.max}
+          step="1"
+          value={value.maxFrames}
+          onChange={(e) => set("maxFrames", Math.max(1, Math.min(PHOTO_CAP.max, Math.round(Number(e.target.value) || PHOTO_CAP.default))))}
+        />
       </label>
       <label className="check" title="Detect the item on the plain table and crop to it with a margin">
         <input type="checkbox" checked={value.crop} onChange={(e) => set("crop", e.target.checked)} /> Auto-crop

@@ -16,7 +16,11 @@ export const VINTED_CONDITIONS = Object.keys(CONDITION_LABELS) as Condition[];
 export const VINTED_LIMITS = { titleMaxLength: 100, descriptionMaxLength: 2000 } as const;
 
 export type ApiItem = Item & { listing: ListingDraft | null; listingError: string | null; approvalProblems: string[] };
-export type ApiSession = Omit<Session, "items"> & { items: ApiItem[] };
+/** `photoCap` = max photos per item (`options.maxFrames`): the most listing photos an item may have selected. */
+export type ApiSession = Omit<Session, "items"> & { items: ApiItem[]; photoCap: number };
+
+/** Mirrors DEFAULT_MAX_PHOTOS_PER_ITEM / MAX_PHOTOS_PER_ITEM_LIMIT in src/types (20 = Vinted's photo limit). */
+export const PHOTO_CAP = { default: 5, max: 20 } as const;
 
 export interface Health {
   ok: boolean;

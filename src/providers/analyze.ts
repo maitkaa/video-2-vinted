@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { ProviderHintsSchema, localeForDomain, type Item, type ProviderHints, type Session } from "../types/index.js";
 import type { WorkspaceStore } from "../store/store.js";
-import { orderedFrames, selectedFrames } from "../store/operations.js";
+import { listingFrames, orderedFrames, photoCap } from "../store/operations.js";
 import { errorMessage } from "../util/errors.js";
 import { mapLimit, nowIso } from "../util/misc.js";
 import type { VisionProvider } from "./types.js";
@@ -65,7 +65,8 @@ export async function analyzeSession(
   const failed: AnalyzeOutcome["failed"] = [];
 
   await mapLimit(targets, req.concurrency, async (item) => {
-    const frames = selectedFrames(item).filter((f) => f.role !== "label");
+    // The listing photos (never more than the photo cap) ...
+    const frames = listingFrames(item, photoCap(session)).filter((f) => f.role !== "label");
     // Label/tag crops always go along as OCR aids (after the photos), selected as listing photos or not.
     const labels = orderedFrames(item).filter((f) => f.role === "label");
     let update: (it: Item) => void;

@@ -15,6 +15,7 @@ import {
   approvalProblems,
   effectiveListing,
   mergeItems,
+  photoCap,
   selectApprovedItems,
   splitItem,
 } from "../store/operations.js";
@@ -74,10 +75,15 @@ export function findUiDir(): string | null {
   return candidates.find((d) => existsSync(path.join(d, "index.html"))) ?? null;
 }
 
-/** Session as returned by the API: each item gets its effective listing + approval blockers. */
+/**
+ * Session as returned by the API: each item gets its effective listing + approval blockers, and the session
+ * reports its per-item photo cap (`photoCap` = `options.maxFrames`).
+ */
 export function serializeSession(session: Session) {
+  const cap = photoCap(session);
   return {
     ...session,
+    photoCap: cap,
     items: session.items.map((item: Item) => {
       let listing = null;
       let listingError: string | null = null;
@@ -86,7 +92,7 @@ export function serializeSession(session: Session) {
       } catch (err) {
         listingError = errorMessage(err);
       }
-      return { ...item, listing, listingError, approvalProblems: approvalProblems(item) };
+      return { ...item, listing, listingError, approvalProblems: approvalProblems(item, cap) };
     }),
   };
 }

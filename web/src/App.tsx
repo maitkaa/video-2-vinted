@@ -345,7 +345,8 @@ export function App() {
               </button>
             ))}
             <span className="muted">
-              {session.video.originalName} · {session.video.durationSec.toFixed(1)}s · {session.video.width}×{session.video.height}
+              {session.video.originalName} · {session.video.durationSec.toFixed(1)}s · {session.video.width}×{session.video.height} · max{" "}
+              {session.photoCap} photos per item
             </span>
           </nav>
 
@@ -359,6 +360,7 @@ export function App() {
                   sessionId={session.id}
                   item={item}
                   next={session.items[idx + 1] ?? null}
+                  photoCap={session.photoCap}
                   onSession={onSession}
                   onError={(msg) => setFeedback({ kind: "error", title: msg })}
                 />

@@ -14,7 +14,7 @@ import { ExportAdapter } from "../listers/export.js";
 import { VINTED_LIST_MODES, VintedPlaywrightLister, loginInteractive, type ConfirmFn, type VintedListMode } from "../listers/vinted.js";
 import { runLister } from "../listers/run.js";
 import { startServer } from "../server/index.js";
-import { ExtractOptionsOverridesSchema, normalizeDomain, type ExtractOptionsOverrides, type ProviderHints } from "../types/index.js";
+import { DEFAULT_MAX_PHOTOS_PER_ITEM, ExtractOptionsOverridesSchema, MAX_PHOTOS_PER_ITEM_LIMIT, normalizeDomain, type ExtractOptionsOverrides, type ProviderHints } from "../types/index.js";
 import { AppError, errorMessage } from "../util/errors.js";
 import { VERSION } from "../version.js";
 
@@ -30,6 +30,11 @@ if (existsSync(".env")) {
 const num = (name: string) => (value: string) => {
   const n = Number(value);
   if (!Number.isFinite(n)) throw new InvalidArgumentError(`${name} must be a number`);
+  return n;
+};
+const intIn = (name: string, min: number, max: number) => (value: string) => {
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < min || n > max) throw new InvalidArgumentError(`${name} must be a whole number from ${min} to ${max}`);
   return n;
 };
 const list = (value: string) => value.split(",").map((s) => s.trim()).filter(Boolean);
@@ -69,7 +74,11 @@ function addExtractOptions(cmd: Command, { reenable = false } = {}): Command {
   cmd
     .option("--min-stable-sec <sec>", "minimum still time per item (default 1.5)", num("min-stable-sec"))
     .option("--motion-threshold <0..1>", "frame-difference threshold for 'still' (default 0.06)", num("motion-threshold"))
-    .option("--max-frames <n>", "sharpest frames kept per item (default 4)", num("max-frames"))
+    .option(
+      "--max-frames <n>",
+      `max photos per item: the sharpest n frames are kept, and an item never has more than n listing photos (merge/re-extract/selection/export/list all enforce it; 1–${MAX_PHOTOS_PER_ITEM_LIMIT}, default ${DEFAULT_MAX_PHOTOS_PER_ITEM})`,
+      intIn("max-frames", 1, MAX_PHOTOS_PER_ITEM_LIMIT),
+    )
     .option("--sample-fps <fps>", "motion analysis sampling rate (default 4)", num("sample-fps"))
     .option("--crop-margin <0..1>", "margin around the detected item when cropping (default 0.08)", num("crop-margin"))
     .option("--max-straighten-deg <deg>", "largest straightening correction (default 15)", num("max-straighten-deg"))
@@ -343,7 +352,7 @@ program
     const session = await s.get(await s.resolveSessionId(o.session));
     if (o.json) return console.log(JSON.stringify(session, null, 2));
     const sum = summarizeSession(session);
-    console.log(`${session.id} — ${session.name} (${session.video.originalName}, ${session.video.durationSec.toFixed(1)}s, ${sum.itemCount} items)`);
+    console.log(`${session.id} — ${session.name} (${session.video.originalName}, ${session.video.durationSec.toFixed(1)}s, ${sum.itemCount} items, max ${session.options.maxFrames} photos per item)`);
     for (const item of session.items) {
       let title = "(no draft)";
       try {

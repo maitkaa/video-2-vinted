@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { ListingDraftSchema, ListingEditsSchema } from "./listing.js";
+import { ListingDraftSchema, ListingEditsSchema, VINTED_LIMITS } from "./listing.js";
 
 export const REVIEW_STATUSES = ["pending", "approved", "rejected", "listed", "exported"] as const;
 export const ReviewStatusSchema = z.enum(REVIEW_STATUSES);
@@ -9,6 +9,11 @@ export type ReviewStatus = z.infer<typeof ReviewStatusSchema>;
 export const USER_SETTABLE_STATUSES = ["pending", "approved", "rejected"] as const;
 export const UserStatusSchema = z.enum(USER_SETTABLE_STATUSES);
 
+/** Default maximum number of listing photos per item. */
+export const DEFAULT_MAX_PHOTOS_PER_ITEM = 5;
+/** Upper bound for the per-item photo cap: Vinted accepts at most 20 photos per listing. */
+export const MAX_PHOTOS_PER_ITEM_LIMIT = VINTED_LIMITS.maxPhotos;
+
 export const ExtractOptionsSchema = z.object({
   /** Minimum duration (seconds) a low-motion interval must last to count as an item. */
   minStableSec: z.number().positive().max(600).default(1.5),
@@ -16,8 +21,13 @@ export const ExtractOptionsSchema = z.object({
   motionThreshold: z.number().positive().max(1).default(0.06),
   /** Max drift (0..1) from the first frame of a stable run before the run is split. */
   driftThreshold: z.number().positive().max(1).default(0.12),
-  /** Number of sharpest frames to keep per item (1..10). */
-  maxFrames: z.number().int().min(1).max(10).default(4),
+  /**
+   * Max photos per item (the per-item listing photo cap, 1..20; 20 = Vinted's photo limit). Extraction keeps
+   * at most this many sharpest frames, and an item can never have more than this many *selected* photos
+   * (merge / re-extract / split / selection all enforce it; export and listing never send more).
+   * Label crops (`role: "label"`) don't count unless the user selects one as a listing photo.
+   */
+  maxFrames: z.number().int().min(1).max(MAX_PHOTOS_PER_ITEM_LIMIT).default(DEFAULT_MAX_PHOTOS_PER_ITEM),
   /** Sampling rate (frames/s) used for motion analysis. */
   sampleFps: z.number().positive().max(30).default(4),
   /** Candidate frames evaluated per item before keeping the sharpest `maxFrames`. */

@@ -11,6 +11,8 @@ interface Props {
   sessionId: string;
   item: ApiItem;
   next: ApiItem | null;
+  /** Max photos per item (session `photoCap`). */
+  photoCap: number;
   onSession: (s: ApiSession) => void;
   onError: (message: string) => void;
 }
@@ -77,7 +79,7 @@ function fmtTime(sec: number) {
   return `${m}:${s}`;
 }
 
-export function ItemCard({ sessionId, item, next, onSession, onError }: Props) {
+export function ItemCard({ sessionId, item, next, photoCap, onSession, onError }: Props) {
   const [form, setForm] = useState<FormState>(() => toForm(item));
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -93,6 +95,8 @@ export function ItemCard({ sessionId, item, next, onSession, onError }: Props) {
   const maxSharp = Math.max(1, ...item.frames.map((f) => f.sharpness));
   const labelInfo = item.listing?.labelInfo ?? item.draft?.labelInfo ?? null;
   const locked = item.status === "listed" || item.status === "exported";
+  const selectedCount = item.frames.filter((f) => f.selected).length;
+  const atCap = selectedCount >= photoCap;
 
   const set = <K extends keyof FormState>(key: K, value: FormState[K]) => {
     setForm((f) => ({ ...f, [key]: value }));
@@ -167,6 +171,12 @@ export function ItemCard({ sessionId, item, next, onSession, onError }: Props) {
         </p>
       )}
 
+      <p className={`photo-count${selectedCount > photoCap ? " over" : ""}`} title="Max photos per item: selected photos are what gets exported / uploaded to Vinted">
+        📷 {selectedCount}/{photoCap} photos selected
+        {selectedCount > photoCap && ` — over the max; only the first ${photoCap} are exported/listed. Drop ${selectedCount - photoCap} to approve.`}
+        {selectedCount === photoCap && " (max reached — drop one to pick another)"}
+      </p>
+
       <div className="card-body">
         <div className="photos">
           {frames.map((f, i) => {
@@ -195,10 +205,12 @@ export function ItemCard({ sessionId, item, next, onSession, onError }: Props) {
                   </button>
                   <button
                     className={`icon toggle ${f.selected ? "on" : ""}`}
-                    disabled={busy || locked}
+                    disabled={busy || locked || (!f.selected && atCap)}
                     onClick={() => patch({ frames: [{ id: f.id, selected: !f.selected }] }, true)}
                     title={
-                      f.role === "label"
+                      !f.selected && atCap
+                        ? `Max ${photoCap} photos per item reached — drop another photo first`
+                        : f.role === "label"
                         ? f.selected
                           ? "Don't upload this label crop as a listing photo (it's still sent to the AI)"
                           : "Also upload this label crop as a listing photo"

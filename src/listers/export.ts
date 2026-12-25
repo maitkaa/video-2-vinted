@@ -1,7 +1,7 @@
 import { copyFile, mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { CONDITION_LABELS, type Item, type ListerResult } from "../types/index.js";
-import { assertApproved, effectiveListing, selectedFrames } from "../store/operations.js";
+import { assertApproved, effectiveListing, listingFrames, photoCap, selectedFrames } from "../store/operations.js";
 import { errorMessage } from "../util/errors.js";
 import { nowIso, slugify } from "../util/misc.js";
 import type { ListContext, ListingAdapter } from "./types.js";
@@ -40,7 +40,10 @@ export class ExportAdapter implements ListingAdapter {
     const dir = path.join(this.outDir, ctx.session.id, `${String(item.index + 1).padStart(2, "0")}-${slugify(listing.title)}`);
     await rm(dir, { recursive: true, force: true });
     await mkdir(dir, { recursive: true });
-    const frames = selectedFrames(item);
+    // Never more than the item's photo cap (old sessions may still hold more selections).
+    const cap = photoCap(ctx.session);
+    const frames = listingFrames(item, cap);
+    const overCap = selectedFrames(item).length - frames.length;
     const photos: string[] = [];
     for (const [i, frame] of frames.entries()) {
       const name = `${String(i + 1).padStart(2, "0")}.jpg`;
@@ -90,6 +93,6 @@ export class ExportAdapter implements ListingAdapter {
     await writeFile(path.join(dir, "listing.md"), md, "utf8");
     await writeFile(path.join(dir, "listing.json"), JSON.stringify(json, null, 2) + "\n", "utf8");
     ctx.log(`Exported item ${item.index + 1} → ${dir}`);
-    return { itemId: item.id, adapter: this.name, mode: this.mode, ok: true, status: "exported", message: `Exported ${photos.length} photo(s)`, notes: [], outputDir: dir, at: nowIso() };
+    return { itemId: item.id, adapter: this.name, mode: this.mode, ok: true, status: "exported", message: `Exported ${photos.length} photo(s)`, notes: overCap > 0 ? [`${overCap} selected photo(s) over the max of ${cap} per item were not exported`] : [], outputDir: dir, at: nowIso() };
   }
 }

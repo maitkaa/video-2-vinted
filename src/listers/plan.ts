@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { CONDITION_LABELS, VINTED_LIMITS, type Condition, type Item, type Session } from "../types/index.js";
 import type { WorkspaceStore } from "../store/store.js";
-import { effectiveListing, selectedFrames } from "../store/operations.js";
+import { effectiveListing, listingFrames, photoCap, selectedFrames } from "../store/operations.js";
 import { AppError } from "../util/errors.js";
 
 export interface ListingPlan {
@@ -31,13 +31,15 @@ export interface ListingPlan {
 export function buildListingPlan(store: WorkspaceStore, session: Session, item: Item, domain: string): ListingPlan {
   const listing = effectiveListing(item);
   if (!listing) throw new AppError(`Item ${item.id} has no listing draft`);
-  const photos = selectedFrames(item)
-    .slice(0, VINTED_LIMITS.maxPhotos)
-    .map((f) => {
-      const file = store.framePath(session.id, f.filename);
-      return { file, exists: existsSync(file) };
-    });
+  // Never more than the item's photo cap (and never more than Vinted accepts).
+  const cap = Math.min(photoCap(session), VINTED_LIMITS.maxPhotos);
+  const photos = listingFrames(item, cap).map((f) => {
+    const file = store.framePath(session.id, f.filename);
+    return { file, exists: existsSync(file) };
+  });
   const warnings: string[] = [];
+  const selectedCount = selectedFrames(item).length;
+  if (selectedCount > cap) warnings.push(`${selectedCount} photos selected; only the first ${cap} (max photos per item) are used`);
   const missing = photos.filter((p) => !p.exists);
   if (photos.length === 0) warnings.push("No photos selected");
   if (missing.length) warnings.push(`${missing.length} photo file(s) missing: ${missing.map((m) => m.file).join(", ")}`);

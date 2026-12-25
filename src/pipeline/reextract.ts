@@ -14,7 +14,13 @@
  *
  * Item mode (`itemIds`): re-picks and re-processes the photos inside each item's existing time range
  * (segmentation options don't apply). Drafts and edits are kept; an `approved` item goes back to `pending`
- * because its photos changed. `listed`/`exported` items are refused.
+ * because its photos changed. `listed`/`exported` items are refused. Item mode never changes session
+ * options, so `maxFrames` may be lowered for these items but not raised above the session's photo cap
+ * (422 `photo_cap`; re-extract the whole session to raise the cap).
+ *
+ * Photo cap: re-extracted items get at most `maxFrames` photos (all selected). In session mode the new
+ * `maxFrames` becomes the session's cap; open items kept with their old frames get their selection trimmed to
+ * it (sharpest / most spread kept); frozen items keep their frames, and export/listing use at most the cap.
  *
  * Original frame files of replaced frames are deleted only when no item references them any more.
  */
@@ -24,7 +30,7 @@ import path from "node:path";
 import { z } from "zod";
 import { ExtractOptionsOverridesSchema, ExtractOptionsSchema, type ExtractOptions, type Frame, type Item, type Session } from "../types/index.js";
 import type { WorkspaceStore } from "../store/store.js";
-import { findItem, frameFiles, renumberItems } from "../store/operations.js";
+import { enforcePhotoCap, findItem, frameFiles, photoCap, renumberItems } from "../store/operations.js";
 import { AppError } from "../util/errors.js";
 import { nowIso } from "../util/misc.js";
 import { analyzeVideo, extractSegmentFrames } from "./extract.js";
@@ -112,6 +118,14 @@ export async function reextractSession(
   if (!existsSync(videoPath)) throw new AppError(`Source video is no longer available: ${videoPath}`, 400, "invalid_video");
   const options = ExtractOptionsSchema.parse({ ...session.options, ...req.options });
   const framesDir = store.framesDir(sessionId);
+  if (req.itemIds && options.maxFrames > photoCap(session)) {
+    throw new AppError(
+      `maxFrames ${options.maxFrames} exceeds this session's max photos per item (${photoCap(session)}); re-extract the whole session to raise it`,
+      422,
+      "photo_cap",
+      { cap: photoCap(session), requested: options.maxFrames },
+    );
+  }
   return req.itemIds ? reextractItems(store, session, req.itemIds, options, framesDir, onProgress) : reextractAll(store, session, options, req.force, framesDir, onProgress);
 }
 
@@ -241,6 +255,8 @@ async function reextractAll(
     s.items = keep;
     renumberItems(s);
     s.options = options;
+    // New cap applies to every open item (re-extracted ones already comply; kept ones may not).
+    for (const it of s.items) if (!FROZEN.has(it.status)) enforcePhotoCap(it, options.maxFrames);
     s.logs.push({
       at: now,
       level: removed.length && force ? "warn" : "info",
