@@ -74,7 +74,7 @@ Global option: `--data-dir <dir>` (default `$VIDEO_2_VINTED_DATA_DIR` or `./.vid
 
 | Command | What it does | Key options |
 |---|---|---|
-| `ingest <video...>` | Probe, segment, extract the sharpest frames, then crop/straighten/normalize them and cut label crops. Several videos (or `--batch`) → one batch, one session per video; a failing video doesn't stop the others | `--name`, `--batch [name]`, `--min-stable-sec 1.5`, `--motion-threshold 0.06`, `--max-frames 4`, `--sample-fps 4`, `--no-merge-similar`, `--no-crop`, `--no-straighten`, `--no-normalize`, `--no-label-crops`, `--crop-margin 0.08`, `--max-straighten-deg 15`, `--max-label-crops 2`, `--analyze`, `--provider`, `--language`, `--currency`, `--domain` |
+| `ingest <video...>` | Probe, segment, extract the sharpest frames, then crop/straighten/normalize them and cut label crops. Several videos (or `--batch`) → one batch, one session per video; a failing video doesn't stop the others | `--name`, `--batch [name]`, `--min-stable-sec 1.5`, `--motion-threshold 0.06`, `--max-frames 5` (max photos per item, 1–20), `--sample-fps 4`, `--no-merge-similar`, `--no-crop`, `--no-straighten`, `--no-normalize`, `--no-label-crops`, `--crop-margin 0.08`, `--max-straighten-deg 15`, `--max-label-crops 2`, `--analyze`, `--provider`, `--language`, `--currency`, `--domain` |
 | `reextract` | Re-run extraction for a session (or single items) with changed options, **preserving review work** ([rules](#re-extract-and-your-review-work)) | `--session`, `--items id1,id2`, `--force`, `--json`, plus every extraction flag of `ingest`. To switch a step back on, use the positive form (`--crop`, `--straighten`, `--normalize`, `--label-crops`, `--merge-similar`). Only flags you pass change; everything else keeps the session's current options |
 | `batches [batchId]` | List batches, or show the per-video status and errors of one batch | `--json` |
 | `analyze` | Draft listings with a vision provider | `--session`, `--provider`, `--model`, `--scope unanalyzed\|pending\|all` (default `pending`), `--items id1,id2`, `--language`, `--currency`, `--domain`, `--concurrency` |
@@ -129,12 +129,37 @@ Every provider's output is normalized and validated in code, not just asked for 
 ## How extraction works
 
 1. **Probe:** `ffprobe` reads duration, fps, resolution and rotation.
-2. **Motion:** `ffmpeg` decodes the video at `sampleFps` (default 4) into tiny 96-px grayscale frames, streamed straight into memory. TypeScript computes the **normalized mean absolute difference** between consecutive frames. It's deterministic and doesn't depend on ffmpeg's scene-detection filters.
+2. **Motion:** `ffmpeg` decodes the video at `sampleFps` (default 4) into tiny 96-px grayscale frames. Its stdout is **streamed chunk by chunk** and reassembled into frames as it arrives (no whole-output buffer, no output size limit). TypeScript computes the **normalized mean absolute difference** between consecutive frames on the fly. It's deterministic and doesn't depend on ffmpeg's scene-detection filters.
 3. **Segmentation:** an item is a run where motion stays below `motionThreshold` (default **0.06**) for at least `minStableSec` (default **1.5 s**). Runs are also split if they slowly drift more than `driftThreshold` (0.12) from their first frame. Neighbouring runs that look identical (a hand briefly passing over the same item) are merged.
-4. **Sharpness:** for every item, `candidatesPerItem` (12) frames are extracted as JPGs, and each is scored with the **variance of the Laplacian** on an ffmpeg-decoded grayscale copy. Out-of-focus and motion-blurred frames score low. The `maxFrames` (default 4) sharpest frames are kept, spread out in time, sharpest first (best cover photo). The rest are deleted.
+4. **Sharpness:** for every item, `candidatesPerItem` (12) frames are extracted as JPGs, and each is scored with the **variance of the Laplacian** on an ffmpeg-decoded grayscale copy. Out-of-focus and motion-blurred frames score low. The `maxFrames` (**max photos per item**, default 5) sharpest frames are kept, spread out in time, sharpest first (best cover photo). The rest are deleted.
 
 5. **Photo processing** (each kept frame, all switchable, see below). The untouched frame stays on disk as `originalFilename`. A processed variant (`*-proc.jpg`) is written only if something changed, and becomes the photo that is reviewed, exported and listed. You can switch any photo back to its original in the UI (✨ processed / ◻ original) or via the API (`frameVariants`).
 6. **Label crops:** the first two photos of each item are scanned for labels, tags and barcodes. Zoomed crops are saved as extra frames with `role: "label"`.
+
+### Long videos and long still shots
+
+Videos of 30–60+ minutes and items that stay in frame for minutes are fine:
+
+- **Constant memory for motion analysis.** Frames are processed one at a time as ffmpeg produces them. Only the previous frame, the current run's first frame, the per-sample motion numbers and the segments found so far are kept. For `mergeSimilar` (comparing the middle frames of neighbouring runs), the frames from the last segment's middle onwards are retained, within an explicit **32 MiB budget** (≈ 6,400 frames at the default 96-px width, about 25 minutes at 4 fps). Beyond that, the window is thinned by half and the nearest retained frame is used. Inside a still run neighbouring samples are near-identical, so results don't change in practice; below the budget they are identical to processing the whole video in memory.
+- **Bounded work per item.** However long an item stays still, exactly `candidatesPerItem` (12) candidate frames are decoded (each with a fast seek), and crop/straighten/normalize and label detection only run on the kept `maxFrames` photos. Re-extract and batch ingest use the same code path, one video at a time.
+- Decoding the video once for motion is the only cost that grows with length (ffmpeg's speed).
+
+### Max photos per item
+
+`maxFrames` (default **5**, 1–**20**, Vinted's photo limit) is a hard per-item cap on **listing photos** — the *selected* frames that are exported and uploaded. It is stored on the session (`options.maxFrames`, reported by the API as `photoCap`) and labelled "Max photos per item" in the UI.
+
+| Where | What happens |
+|---|---|
+| Extraction / re-extract | At most `maxFrames` photos per item, all selected. Session re-extract makes the new value the session's cap. Single-item re-extract may lower it for those items, but can't raise it above the session cap (**422 `photo_cap`**) |
+| Merge | All frames are kept in the merged item, but only up to the cap stay **selected**: the sharpest, most time-spread of the frames that were selected (a frame you dropped is never re-selected). The others are **deselected, not deleted**, so no file still referenced is removed and you can swap photos back |
+| Split | Each half is trimmed the same way (only matters for items already over the cap) |
+| Selecting photos (UI/API) | Selecting a photo that would go over the cap is **refused with 422 `photo_cap`**. Drop one first, or swap in one patch (`frames: [{id: a, selected: false}, {id: b, selected: true}]`). Deselecting is always allowed. The UI shows "n/5 photos selected" and disables "keep" at the cap |
+| Export / Vinted plan / AI analysis | Never more than the first `maxFrames` selected photos (also never more than 20) |
+| Approval | Blocked while more photos are selected than the cap ("8 photos selected but the max per item is 5") |
+
+**Label crops** (`role: "label"`) are OCR aids, not listing photos: they are unselected by default and don't count. If you select one as a listing photo ("+ photo"), it counts towards the cap like any other photo. Label crops are always sent to the AI, regardless of the cap.
+
+**Older sessions** keep the `maxFrames` they were created with (e.g. 4), or get 5 if it's missing, and load unchanged even if an item has more photos selected than the cap. The cap is applied on the next merge, split or session re-extract (for open items). Until then, export and listing use only the first `maxFrames` selected photos (with a warning in the plan / a note in the export result), and the item can't be (re-)approved until you drop the extra photos. Already-approved items are never changed behind your back: when a session re-extract lowers the cap, they keep their photos, and export/listing use the first `maxFrames`.
 
 Typical values: a still scene scores ~0.000–0.02 motion, and a hand swapping items ~0.15–0.3. If items are missed, lower `--min-stable-sec` or raise `--motion-threshold`. If one item is split in two, use **Merge with next** in the UI (or raise `--min-stable-sec`).
 
@@ -167,6 +192,7 @@ What each step did is recorded per frame in `processing` (`crop`, `angleDeg`, `b
 - **Unmatched items with review work** (a draft, edits, `rejected`, or lister results) block the run with **409 `reextract_conflict`**, which lists those items. Approve them first, re-extract single items instead, or pass `--force` / `force: true` (UI: "Remove them and re-extract anyway") to remove them. Forced removals are logged.
 - **Single items** (`--items`, `itemIds`, or **⟳ Re-extract photos** on a card) re-pick and re-process the photos inside the item's current time range. Segmentation options don't apply there. The draft and edits are kept, but an **approved item goes back to `pending`** because its photos changed and must be re-approved. Listed/exported items are refused.
 - Option overrides are partial. Only the fields you pass change; the merged options are saved on the session (session mode only). Replaced frame files are deleted once no item references them.
+- Max photos per item: session mode applies the new `maxFrames` as the session's cap; single items can use a lower `maxFrames` but not a higher one than the session cap (422 `photo_cap`). See [Max photos per item](#max-photos-per-item).
 
 ## Review UI & REST API
 
@@ -175,23 +201,23 @@ What each step did is recorded per frame in `processing` (`crop`, `angleDeg`, `b
 | Method & path | Purpose |
 |---|---|
 | `GET /api/health` | Version, configured providers, detected browser |
-| `GET /api/sessions` · `GET /api/sessions/:id` | Session summaries · full session (items include the effective `listing` and `approvalProblems`) |
+| `GET /api/sessions` · `GET /api/sessions/:id` | Session summaries · full session (`photoCap` = max photos per item; items include the effective `listing` and `approvalProblems`) |
 | `POST /api/sessions/ingest` | `multipart/form-data` (`video` file **or** `path`, plus `options`/`hints` JSON, `analyze`, `provider`, `name`) or JSON `{ path, options, analyze, provider, hints }` |
 | `POST /api/sessions/:id/analyze` | `{ provider?, model?, scope?, itemIds?, hints? }` |
-| `PATCH /api/sessions/:id/items/:itemId` | `{ fields?, status?: pending\|approved\|rejected, frames?: [{id, selected}], frameOrder?: [ids], moveFrame?: {id, delta}, frameVariants?: [{id, variant: processed\|original}] }` (switching a photo variant re-pends an approved item) |
+| `PATCH /api/sessions/:id/items/:itemId` | `{ fields?, status?: pending\|approved\|rejected, frames?: [{id, selected}], frameOrder?: [ids], moveFrame?: {id, delta}, frameVariants?: [{id, variant: processed\|original}] }` (switching a photo variant re-pends an approved item; selecting more photos than `photoCap` → **422 `photo_cap`**) |
 | `POST /api/sessions/:id/reextract` | `{ options?: {…partial extraction options}, itemIds?, force? }` → `{ session, mode, updated, added, removed, frozen }`; **409 `reextract_conflict`** with the at-risk items in `details` |
 | `POST /api/batches` | Multi-video ingest. `multipart/form-data` (`video` × n and/or `path` × n, plus `options`/`hints` JSON, `analyze`, `provider`, `name`, `wait`) or JSON `{ paths: [...], options?, analyze?, provider?, hints?, name?, wait? }`. Returns `202 { batch }` and processes in the background (`wait: true` → `201` when finished) |
 | `GET /api/batches` · `GET /api/batches/:id` | Batch records · one batch with per-video status/errors and the summaries of its finished sessions |
 | `POST /api/sessions/:id/items/:itemId/split` | `{ atFrameIndex }` or `{ atSec }`; the frames from that point on become a new item |
-| `POST /api/sessions/:id/items/merge` | `{ itemIds: [a, b] }` (adjacent items only) |
+| `POST /api/sessions/:id/items/merge` | `{ itemIds: [a, b] }` (adjacent items only; the merged selection is capped at `photoCap`) |
 | `POST /api/sessions/:id/export` | Export approved items (`{ itemIds?, keepStatus? }`); **400** if none are approved or any requested item isn't |
 | `POST /api/sessions/:id/list` | `{ mode: dry-run\|assisted\|draft, domain?, itemIds? }`; same gate. Dry-run returns the plan, browser modes return `202 { job }` |
 | `GET /api/jobs/:jobId` | Poll a browser listing job |
 | `GET /api/sessions/:id/frames/:filename` | Frame JPGs (processed, original and label crops) |
 
-Extraction `options` accept: `minStableSec`, `motionThreshold`, `driftThreshold`, `maxFrames`, `sampleFps`, `candidatesPerItem`, `analysisWidth`, `sharpnessWidth`, `mergeSimilar`, `crop`, `cropMargin`, `straighten`, `maxStraightenDeg`, `normalize`, `labelCrops`, `maxLabelCrops`.
+Extraction `options` accept: `minStableSec`, `motionThreshold`, `driftThreshold`, `maxFrames` (max photos per item, integer 1–20, default 5; out of range → 400 `validation_error` on ingest, batch ingest and re-extract), `sampleFps`, `candidatesPerItem`, `analysisWidth`, `sharpnessWidth`, `mergeSimilar`, `crop`, `cropMargin`, `straighten`, `maxStraightenDeg`, `normalize`, `labelCrops`, `maxLabelCrops`.
 
-Review rules: approving requires a title, a description, a price > 0 and at least one selected photo. Editing an approved item sends it back to `pending`. Listed/exported items are locked until you set them back to pending.
+Review rules: approving requires a title, a description, a price > 0 and at least one, but no more than `photoCap`, selected photos. Editing an approved item sends it back to `pending`. Listed/exported items are locked until you set them back to pending.
 
 ## Architecture
 
