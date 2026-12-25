@@ -5,6 +5,9 @@
 `video-2-vinted` turns **one continuous video** of you placing items on a table one by one into **ready-to-review Vinted listing drafts**: it splits the video into items, picks the sharpest photos of each, asks a vision model *you* choose (bring your own key, or run locally) to draft title/description/brand/size/condition/price, and gives you a local web UI to fix and **approve** everything. Only approved items can be exported or listed, and listing on Vinted is **human-in-the-loop**: the tool fills in the form and *you* click Upload.
 
 - 🎬 **Video → items** with `ffmpeg`/`ffprobe`: deterministic motion segmentation + real sharpness ranking (Laplacian variance)
+- 🖼️ **Listing-ready photos**: auto-crop to the item, straighten slightly rotated items, bounded lighting/white-balance normalization. The original frame is always kept
+- 🏷️ **Label / tag / barcode zoom crops** sent to the vision model so brand, size and materials come from the label, not a guess
+- 📦 **Multi-video batches** and **re-extract** with new options without losing your review work
 - 🔑 **BYOK AI vision**: OpenAI, Anthropic, Gemini, Ollama (local), or an offline Mock, all returning a Zod-validated draft
 - 🧑‍⚖️ **Local review UI** (React): keep/drop & reorder photos, split/merge items, edit every field, approve/reject
 - 🛡️ **Hard approval gate** in the API *and* in every lister: nothing unapproved is ever exported or listed
@@ -48,6 +51,8 @@ cp .env.example .env          # optional: add an API key for the provider you wa
 
 # 1. Extract items from your video (+ draft listings with the offline mock provider)
 pnpm cli ingest ~/Videos/haul.mp4 --analyze --provider mock --domain https://www.vinted.lt
+#    …or several videos at once (one batch, one session per video)
+pnpm cli ingest ~/Videos/haul-1.mp4 ~/Videos/haul-2.mp4 --batch "Spring clear-out"
 
 # 2. Review & approve in the browser
 pnpm build && pnpm cli review   # → http://127.0.0.1:5174
@@ -69,13 +74,15 @@ Global option: `--data-dir <dir>` (default `$VIDEO_2_VINTED_DATA_DIR` or `./.vid
 
 | Command | What it does | Key options |
 |---|---|---|
-| `ingest <video>` | Probe, segment and extract the sharpest frames into a new session | `--name`, `--min-stable-sec 1.5`, `--motion-threshold 0.06`, `--max-frames 4`, `--sample-fps 4`, `--no-merge-similar`, `--analyze`, `--provider`, `--language`, `--currency`, `--domain` |
+| `ingest <video...>` | Probe, segment, extract the sharpest frames, then crop/straighten/normalize them and cut label crops. Several videos (or `--batch`) → one batch, one session per video; a failing video doesn't stop the others | `--name`, `--batch [name]`, `--min-stable-sec 1.5`, `--motion-threshold 0.06`, `--max-frames 4`, `--sample-fps 4`, `--no-merge-similar`, `--no-crop`, `--no-straighten`, `--no-normalize`, `--no-label-crops`, `--crop-margin 0.08`, `--max-straighten-deg 15`, `--max-label-crops 2`, `--analyze`, `--provider`, `--language`, `--currency`, `--domain` |
+| `reextract` | Re-run extraction for a session (or single items) with changed options, **preserving review work** ([rules](#re-extract-and-your-review-work)) | `--session`, `--items id1,id2`, `--force`, `--json`, plus every extraction flag of `ingest`. To switch a step back on, use the positive form (`--crop`, `--straighten`, `--normalize`, `--label-crops`, `--merge-similar`). Only flags you pass change; everything else keeps the session's current options |
+| `batches [batchId]` | List batches, or show the per-video status and errors of one batch | `--json` |
 | `analyze` | Draft listings with a vision provider | `--session`, `--provider`, `--model`, `--scope unanalyzed\|pending\|all` (default `pending`), `--items id1,id2`, `--language`, `--currency`, `--domain`, `--concurrency` |
 | `review` | Start the local API + review UI | `--port 5174`, `--host 127.0.0.1`, `--no-open` |
 | `login` | Open a visible browser on the Vinted domain to log in once (Google/Apple/2FA fine) | `--domain`, `--profile-dir`, `--browser` |
 | `list` | List **approved** items on Vinted | `--session`, `--mode assisted\|draft\|dry-run` (default `assisted`), `--domain`, `--items`, `--profile-dir`, `--browser`, `--json` |
 | `export` | Export **approved** items to `exports/<sessionId>/<NN>-<slug>/` | `--session`, `--out ./exports`, `--items`, `--keep-status` |
-| `status` | List sessions, or the items of one session | `--session`, `--json` |
+| `status` | List sessions, or the items of one session (photo and label-crop counts) | `--session`, `--json` |
 
 ### Listing modes
 
@@ -126,7 +133,40 @@ Every provider's output is normalized and validated in code, not just asked for 
 3. **Segmentation:** an item is a run where motion stays below `motionThreshold` (default **0.06**) for at least `minStableSec` (default **1.5 s**). Runs are also split if they slowly drift more than `driftThreshold` (0.12) from their first frame. Neighbouring runs that look identical (a hand briefly passing over the same item) are merged.
 4. **Sharpness:** for every item, `candidatesPerItem` (12) frames are extracted as JPGs, and each is scored with the **variance of the Laplacian** on an ffmpeg-decoded grayscale copy. Out-of-focus and motion-blurred frames score low. The `maxFrames` (default 4) sharpest frames are kept, spread out in time, sharpest first (best cover photo). The rest are deleted.
 
+5. **Photo processing** (each kept frame, all switchable, see below). The untouched frame stays on disk as `originalFilename`. A processed variant (`*-proc.jpg`) is written only if something changed, and becomes the photo that is reviewed, exported and listed. You can switch any photo back to its original in the UI (✨ processed / ◻ original) or via the API (`frameVariants`).
+6. **Label crops:** the first two photos of each item are scanned for labels, tags and barcodes. Zoomed crops are saved as extra frames with `role: "label"`.
+
 Typical values: a still scene scores ~0.000–0.02 motion, and a hand swapping items ~0.15–0.3. If items are missed, lower `--min-stable-sec` or raise `--motion-threshold`. If one item is split in two, use **Merge with next** in the UI (or raise `--min-stable-sec`).
+
+### Photo processing: crop, straighten, normalize
+
+All of it is pure TypeScript on ffmpeg-decoded pixels plus ffmpeg filters. No native image libraries.
+
+| Step | How it works | Bounds & fallbacks | Off switch |
+|---|---|---|---|
+| **Auto-crop** | Background = per-channel median of a thin border strip (the table). Foreground = colour distance above an adaptive threshold (border noise × 1.6 + 12, at least 28), cleaned with a 3×3 opening. Connected components ≥ 15% of the largest are kept, so a pair of shoes stays together. The crop is the item box plus `cropMargin` (8%) | Skipped with a recorded reason if the border isn't a plain surface, nothing stands out from the table, the item already fills > 90% of the frame, or the item is tiny | `--no-crop` / `crop: false` |
+| **Straighten** | Angle of the minimum-area bounding rectangle of the item outline, searched over ±`maxStraightenDeg` (coarse 0.5°, then 0.1° steps). ffmpeg `rotate` fills the corners with the table colour, then detection runs again on the rotated frame before cropping | Ignored if < 0.7°, if the outline is round or irregular (box area barely changes with angle), if the estimate hits the bound, or if the item touches the frame edge | `--no-straighten` / `straighten: false` |
+| **Normalize** | Exposure = a pure gain (keeps hue and saturation) that lifts clearly underexposed highlights. Black point only for flat, low-contrast frames, reduced until saturation rises by ≤ 0.06. Gamma only for truly underexposed frames. White balance only against a near-neutral table, as the grey reference. Applied with `colorlevels` + `eq=gamma` | Gain ≤ 1.8, gamma 1–1.35 (never darkens), WB ±8% per channel. Coloured tables (wood) skip WB. Well-exposed shots are left alone. `eq` saturation is never touched | `--no-normalize` / `normalize: false` |
+| **Label crops** | Text, care labels and barcodes are small rectangles of dense, high-contrast edges. The photo is tiled; tiles that are much more detailed than the rest of the item (≥ 3× its 75th percentile) are grouped into rectangles and filtered by size, fill, aspect and frame contact. Up to `maxLabelCrops` (2) crops per item, deduplicated across frames, zoomed up to 4× | Nothing happens if no label is found. All-over patterns such as checks or stripes are not labels. Crops are **not** listing photos by default (toggle "+ photo") but are always sent to the AI | `--no-label-crops` / `labelCrops: false` |
+
+What each step did is recorded per frame in `processing` (`crop`, `angleDeg`, `background`, `tone` with the applied values, and human-readable `notes`, including why a step was skipped). Hover a photo in the UI to see the notes. If processing fails for any reason, the original frame is kept and the reason is recorded.
+
+**Label OCR in drafts:** label crops are sent *after* the photos, and the prompt tells the model to read brand, size and material composition from them and copy legible text verbatim. The result is stored in the draft's optional `labelInfo` (`text`, `brand`, `size`, `materials`, `barcode`). Older sessions without it stay valid (`labelInfo: null`).
+
+### Batches
+
+`ingest a.mp4 b.mp4 …` (or `POST /api/batches`, or picking several files in the UI) creates a **batch**: one normal session per video, each tagged with `batchId`, plus a record in `batches/<batchId>.json` with per-video status (`queued → running → done | failed`), item counts and errors. Videos are processed one at a time, and a broken video only fails its own entry. Existing single-video sessions are unaffected.
+
+### Re-extract and your review work
+
+`reextract` (CLI), `POST /api/sessions/:id/reextract` (API) or **⟳ Re-extract…** (UI) re-runs extraction on the session's source video with changed options. It never silently drops review work:
+
+- **Approved, listed and exported items are frozen.** Their frames, draft, edits and status stay exactly as they are, and newly detected segments that overlap them are discarded.
+- **Other items are matched to the new segments by time overlap** (one-to-one, best overlap first, ≥ 50% of the shorter interval). A matched item keeps its **id, status, AI draft, edits and lister results**. Only its time range and photos are replaced.
+- **New segments** become new `pending` items. **Unmatched items without review work** (pending, no draft, no edits) are removed.
+- **Unmatched items with review work** (a draft, edits, `rejected`, or lister results) block the run with **409 `reextract_conflict`**, which lists those items. Approve them first, re-extract single items instead, or pass `--force` / `force: true` (UI: "Remove them and re-extract anyway") to remove them. Forced removals are logged.
+- **Single items** (`--items`, `itemIds`, or **⟳ Re-extract photos** on a card) re-pick and re-process the photos inside the item's current time range. Segmentation options don't apply there. The draft and edits are kept, but an **approved item goes back to `pending`** because its photos changed and must be re-approved. Listed/exported items are refused.
+- Option overrides are partial. Only the fields you pass change; the merged options are saved on the session (session mode only). Replaced frame files are deleted once no item references them.
 
 ## Review UI & REST API
 
@@ -138,13 +178,18 @@ Typical values: a still scene scores ~0.000–0.02 motion, and a hand swapping i
 | `GET /api/sessions` · `GET /api/sessions/:id` | Session summaries · full session (items include the effective `listing` and `approvalProblems`) |
 | `POST /api/sessions/ingest` | `multipart/form-data` (`video` file **or** `path`, plus `options`/`hints` JSON, `analyze`, `provider`, `name`) or JSON `{ path, options, analyze, provider, hints }` |
 | `POST /api/sessions/:id/analyze` | `{ provider?, model?, scope?, itemIds?, hints? }` |
-| `PATCH /api/sessions/:id/items/:itemId` | `{ fields?, status?: pending\|approved\|rejected, frames?: [{id, selected}], frameOrder?: [ids], moveFrame?: {id, delta} }` |
+| `PATCH /api/sessions/:id/items/:itemId` | `{ fields?, status?: pending\|approved\|rejected, frames?: [{id, selected}], frameOrder?: [ids], moveFrame?: {id, delta}, frameVariants?: [{id, variant: processed\|original}] }` (switching a photo variant re-pends an approved item) |
+| `POST /api/sessions/:id/reextract` | `{ options?: {…partial extraction options}, itemIds?, force? }` → `{ session, mode, updated, added, removed, frozen }`; **409 `reextract_conflict`** with the at-risk items in `details` |
+| `POST /api/batches` | Multi-video ingest. `multipart/form-data` (`video` × n and/or `path` × n, plus `options`/`hints` JSON, `analyze`, `provider`, `name`, `wait`) or JSON `{ paths: [...], options?, analyze?, provider?, hints?, name?, wait? }`. Returns `202 { batch }` and processes in the background (`wait: true` → `201` when finished) |
+| `GET /api/batches` · `GET /api/batches/:id` | Batch records · one batch with per-video status/errors and the summaries of its finished sessions |
 | `POST /api/sessions/:id/items/:itemId/split` | `{ atFrameIndex }` or `{ atSec }`; the frames from that point on become a new item |
 | `POST /api/sessions/:id/items/merge` | `{ itemIds: [a, b] }` (adjacent items only) |
 | `POST /api/sessions/:id/export` | Export approved items (`{ itemIds?, keepStatus? }`); **400** if none are approved or any requested item isn't |
 | `POST /api/sessions/:id/list` | `{ mode: dry-run\|assisted\|draft, domain?, itemIds? }`; same gate. Dry-run returns the plan, browser modes return `202 { job }` |
 | `GET /api/jobs/:jobId` | Poll a browser listing job |
-| `GET /api/sessions/:id/frames/:filename` | Extracted frame JPGs |
+| `GET /api/sessions/:id/frames/:filename` | Frame JPGs (processed, original and label crops) |
+
+Extraction `options` accept: `minStableSec`, `motionThreshold`, `driftThreshold`, `maxFrames`, `sampleFps`, `candidatesPerItem`, `analysisWidth`, `sharpnessWidth`, `mergeSimilar`, `crop`, `cropMargin`, `straighten`, `maxStraightenDeg`, `normalize`, `labelCrops`, `maxLabelCrops`.
 
 Review rules: approving requires a title, a description, a price > 0 and at least one selected photo. Editing an approved item sends it back to `pending`. Listed/exported items are locked until you set them back to pending.
 
@@ -154,21 +199,23 @@ Review rules: approving requires a title, a description, a price > 0 and at leas
 src/
   types/      Zod schemas + types (session, item, frame, listing draft, lister results) and normalization
   store/      JSON workspace store (atomic temp-file + rename writes, per-session locking) + review operations
-  pipeline/   ffprobe/ffmpeg runner, motion segmentation, Laplacian sharpness, ingest
+  pipeline/   ffprobe/ffmpeg runner, motion segmentation, Laplacian sharpness, ingest, batches, re-extract,
+              image analysis (detect.ts crop/skew, tone.ts normalization, labels.ts tag detection, enhance.ts)
   providers/  VisionProvider interface, fetch-based OpenAI/Anthropic/Gemini/Ollama adapters, Mock, analyze
   listers/    ListingAdapter interface, Export adapter, Playwright Vinted lister, runner (gate + status updates)
   server/     Hono REST API + static UI serving (@hono/node-server)
   cli/        commander CLI
 web/          React + Vite review UI
-tests/        Vitest: real ffmpeg pipeline, providers, REST API, listers (incl. headless-Chrome form fill)
+tests/        Vitest: real ffmpeg pipeline + photo processing, batches/re-extract, providers, REST API, listers (incl. headless-Chrome form fill)
 ```
 
 Workspace layout (`.video-2-vinted/`, gitignored):
 
 ```
 sessions/<sessionId>/session.json     # items, frames, AI drafts, user edits, statuses, lister results, logs
-sessions/<sessionId>/frames/*.jpg     # kept frames
+sessions/<sessionId>/frames/*.jpg     # kept frames: originals, *-proc.jpg processed variants, label-*.jpg crops
 sessions/<sessionId>/source.mp4       # only for uploaded videos (local-path ingests are referenced in place)
+batches/<batchId>.json                # multi-video batch records (per-video status and errors)
 ```
 
 **Adding a marketplace or the official Vinted Pro API:** implement `ListingAdapter` (`name`, `mode`, `listItems(ctx, items)`), call `assertApproved(items)` first, and run it through `runLister()`. You get the gate, result logging and status transitions for free.
@@ -195,7 +242,7 @@ pnpm build       # dist/ (CLI + server) and dist/web/ (UI)
 pnpm dev         # API on :5174 (watch) + Vite on :5173
 ```
 
-The pipeline tests generate a synthetic video with ffmpeg on the fly: three textured "items" held still, with a short defocused stretch and fast-moving "hand" transitions. The tests assert that exactly 3 items are found and that blurred frames are never kept.
+The pipeline tests generate a synthetic video with ffmpeg on the fly: three textured "items" held still, with a short defocused stretch and fast-moving "hand" transitions. The tests assert that exactly 3 items are found and that blurred frames are never kept. The photo-processing tests render tabletop scenes with known item rotation, offset, dim lighting and a barcode-style care label. They assert crop bounds, the straightening angle (and that the result is straight), the normalization effect (brighter, same hue, no extra saturation), label-crop detection, and graceful fallbacks. Batch/re-extract tests cover per-video errors, preserved ids/drafts/edits/statuses, frozen approved items, the 409 conflict and V1 session compatibility.
 
 ## License
 
