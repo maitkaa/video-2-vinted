@@ -10,6 +10,9 @@
 - 📦 **Multi-video batches** and **re-extract** with new options without losing your review work
 - 🔑 **BYOK AI vision**: OpenAI, Anthropic, Gemini, Ollama (local), or an offline Mock, all returning a Zod-validated draft
 - 🧑‍⚖️ **Local review UI** (React): keep/drop & reorder photos, split/merge items, edit every field, approve/reject
+- 🌍 **Listing language & 9 Vinted domains** (lt, ee, de, fr, co.uk, it, es, pl, com): pick the language per session; the AI writes in it and labels follow it
+- 🗂️ **Built-in Vinted taxonomy** (offline): category / brand / size / condition mapped deterministically from free text in any supported language, with localized labels, confidence and "check this" flags
+- 💡 **Price comps**: offline reference table that always works, plus an optional external provider of your own (with fast timeout and offline fallback). Shown next to the price; never applied behind your back
 - 🛡️ **Hard approval gate** in the API *and* in every lister: nothing unapproved is ever exported or listed
 - 🛍️ **Assisted Vinted listing** via Playwright with your own logged-in browser profile, or **export** folders for manual upload
 - 💾 Everything stays on your machine in a plain JSON workspace
@@ -74,10 +77,13 @@ Global option: `--data-dir <dir>` (default `$VIDEO_2_VINTED_DATA_DIR` or `./.vid
 
 | Command | What it does | Key options |
 |---|---|---|
-| `ingest <video...>` | Probe, segment, extract the sharpest frames, then crop/straighten/normalize them and cut label crops. Several videos (or `--batch`) → one batch, one session per video; a failing video doesn't stop the others | `--name`, `--batch [name]`, `--min-stable-sec 1.5`, `--motion-threshold 0.06`, `--max-frames 5` (max photos per item, 1–20), `--sample-fps 4`, `--no-merge-similar`, `--no-crop`, `--no-straighten`, `--no-normalize`, `--no-label-crops`, `--crop-margin 0.08`, `--max-straighten-deg 15`, `--max-label-crops 2`, `--analyze`, `--provider`, `--language`, `--currency`, `--domain` |
+| `ingest <video...>` | Probe, segment, extract the sharpest frames, then crop/straighten/normalize them and cut label crops. Several videos (or `--batch`) → one batch, one session per video; a failing video doesn't stop the others | `--name`, `--batch [name]`, `--min-stable-sec 1.5`, `--motion-threshold 0.06`, `--max-frames 5` (max photos per item, 1–20), `--sample-fps 4`, `--no-merge-similar`, `--no-crop`, `--no-straighten`, `--no-normalize`, `--no-label-crops`, `--crop-margin 0.08`, `--max-straighten-deg 15`, `--max-label-crops 2`, `--analyze`, `--provider`, `--language`, `--currency`, `--domain` (stored on the session), `--comps` |
 | `reextract` | Re-run extraction for a session (or single items) with changed options, **preserving review work** ([rules](#re-extract-and-your-review-work)) | `--session`, `--items id1,id2`, `--force`, `--json`, plus every extraction flag of `ingest`. To switch a step back on, use the positive form (`--crop`, `--straighten`, `--normalize`, `--label-crops`, `--merge-similar`). Only flags you pass change; everything else keeps the session's current options |
 | `batches [batchId]` | List batches, or show the per-video status and errors of one batch | `--json` |
-| `analyze` | Draft listings with a vision provider | `--session`, `--provider`, `--model`, `--scope unanalyzed\|pending\|all` (default `pending`), `--items id1,id2`, `--language`, `--currency`, `--domain`, `--concurrency` |
+| `analyze` | Draft listings with a vision provider | `--session`, `--provider`, `--model`, `--scope unanalyzed\|pending\|all` (default `pending`), `--items id1,id2`, `--language` (one of the [listing languages](#listing-language-and-domains); stored on the session), `--currency`, `--domain`, `--concurrency`, `--comps` (also store a price suggestion per item) |
+| `locale` | Show or set a session's listing domain / language / currency | `--session`, `--domain vinted.de`, `--language de`, `--currency EUR`, `--clear`, `--json` |
+| `taxonomy` | Show how a session's items map onto the [built-in taxonomy](#built-in-vinted-taxonomy), map free text, or list the categories | `--session`, `--category "Robe midi"`, `--brand`, `--size`, `--condition`, `--language`, `--domain`, `--list`, `--json` |
+| `price` | [Price suggestions](#price-comps) for a session's items (stored, not applied), or free-form | `--session`, `--items`, `--apply` (only prices you haven't edited), `--json`; free-form: `--category`, `--brand`, `--condition`, `--currency`, `--domain` |
 | `review` | Start the local API + review UI | `--port 5174`, `--host 127.0.0.1`, `--no-open` |
 | `login` | Open a visible browser on the Vinted domain to log in once (Google/Apple/2FA fine) | `--domain`, `--profile-dir`, `--browser` |
 | `list` | List **approved** items on Vinted | `--session`, `--mode assisted\|draft\|dry-run` (default `assisted`), `--domain`, `--items`, `--profile-dir`, `--browser`, `--json` |
@@ -110,7 +116,10 @@ Keys are read from the environment (or `./.env`, which the CLI loads automatical
 | `GEMINI_MODEL` | `gemini-2.0-flash` | Gemini model |
 | `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Local Ollama server (images never leave your machine) |
 | `OLLAMA_MODEL` | `llama3.2-vision` | Ollama vision model |
-| `VINTED_DOMAIN` | `https://www.vinted.com` | Vinted country site; also sets default language/currency (e.g. `vinted.lt` → `lt`/`EUR`, `vinted.pl` → `pl`/`PLN`) |
+| `VINTED_DOMAIN` | `https://www.vinted.com` | Default Vinted country site when a session has no domain of its own; also sets default language/currency (e.g. `vinted.lt` → `lt`/`EUR`, `vinted.pl` → `pl`/`PLN`) |
+| `VIDEO_2_VINTED_PRICE_COMPS_URL` | – | Optional external [price-comps](#price-comps) endpoint (your own service). Unset = offline reference table only, no network |
+| `VIDEO_2_VINTED_PRICE_COMPS_KEY` | – | Optional bearer token for that endpoint (only sent over https or to localhost; never logged or shown in the UI/API) |
+| `VIDEO_2_VINTED_PRICE_COMPS_TIMEOUT_MS` | `3000` | Timeout for the external provider (250–15000 ms); after it, the offline helper answers |
 | `VINTED_PROFILE_DIR` | `~/.config/video-2-vinted/browser-profile` | Persistent browser profile (your Vinted login lives here) |
 | `BROWSER_EXECUTABLE_PATH` | auto-detect | Chrome/Chromium path (auto-detects common Linux/macOS/Windows locations) |
 | `VIDEO_2_VINTED_DATA_DIR` | `./.video-2-vinted` | Workspace directory |
@@ -122,7 +131,7 @@ Model ids go stale as providers retire models. If a provider answers 404 / "mode
 Every provider's output is normalized and validated in code, not just asked for in the prompt:
 
 - `title` trimmed to a single line, max **100** chars (never empty); `description` max **2000** chars
-- `condition` ∈ `new_with_tags | new_without_tags | very_good | good | satisfactory` (synonyms like "like new" are mapped)
+- `condition` ∈ `new_with_tags | new_without_tags | very_good | good | satisfactory` (synonyms like "like new" and localized labels like "Sehr gut", "Très bon état", "Labai geras" are mapped)
 - `proposedPrice` `{ min, recommended, max, currency }`: non-negative, rounded to cents, and **auto-ordered** so `min ≤ recommended ≤ max`
 - `confidence` clamped to 0..1; `colors` / `materials` / `flaws` deduplicated string lists
 
@@ -194,6 +203,61 @@ What each step did is recorded per frame in `processing` (`crop`, `angleDeg`, `b
 - Option overrides are partial. Only the fields you pass change; the merged options are saved on the session (session mode only). Replaced frame files are deleted once no item references them.
 - Max photos per item: session mode applies the new `maxFrames` as the session's cap; single items can use a lower `maxFrames` but not a higher one than the session cap (422 `photo_cap`). See [Max photos per item](#max-photos-per-item).
 
+## Listing language and domains
+
+Each session has an optional **locale** (`domain`, `language`, `currency`). Whatever isn't chosen comes from the domain: request hints → the session's choices → `$VINTED_DOMAIN` → `vinted.com`.
+
+| Domain | Language | Currency |
+|---|---|---|
+| `vinted.lt` | `lt` Lithuanian | EUR |
+| `vinted.ee` | `et` Estonian | EUR |
+| `vinted.de` | `de` German | EUR |
+| `vinted.fr` | `fr` French | EUR |
+| `vinted.co.uk` | `en-GB` English (UK) | GBP |
+| `vinted.it` | `it` Italian | EUR |
+| `vinted.es` | `es` Spanish | EUR |
+| `vinted.pl` | `pl` Polish | PLN |
+| `vinted.com` | `en` English (US) | USD |
+
+- **Choosing:** `--language` / `--domain` on `ingest` and `analyze`, `video-2-vinted locale`, `hints.language` in the API, `PATCH /api/sessions/:id { locale }`, or the 🌍 domain + language selectors in the UI. Explicit choices are stored on the session, so later analyses, taxonomy labels, exports and the lister all use them.
+- **Validation:** an explicit language must be one of `en, en-GB, lt, et, de, fr, it, es, pl` (case and region are normalized: `EN_gb` → `en-GB`, `de-DE` → `de`). Anything else is rejected (CLI error / API 400 `validation_error`).
+- **What it changes:** the language is passed to the vision provider (the prompt names it, e.g. `"de" (German)`), so title, description, colours, materials and flaws are written in it. Taxonomy labels (category path, condition, "one size", kids' ages) use it as well. Changing the language later doesn't rewrite existing drafts: run **Analyze** again.
+- Other Vinted domains (e.g. `vinted.nl`) still work. The AI writes in the domain's language, and taxonomy labels fall back to English.
+- Older sessions have no `locale` and behave as before (domain defaults from `$VINTED_DOMAIN`).
+
+## Built-in Vinted taxonomy
+
+The AI's free-text `category`, `brand`, `size` and `condition` are mapped onto a **built-in, offline taxonomy** shipped in the repo (`src/taxonomy/`):
+
+- **Categories:** a department › group › type tree (women, men, kids, home, entertainment; 68 entries, 55 leaf categories) with labels in all nine languages, e.g. `women/clothing/dresses` = "Damen > Kleidung > Kleider" = "Moterims > Drabužiai > Suknelės". UK wording differs where it should ("Trainers" vs US "Sneakers").
+- **Brands:** 160 commonly resold brands with aliases (`levis`, `H & M`, `tnf`, …) and a rough price tier.
+- **Sizes:** letter sizes (XXXS–5XL), one size, EU/UK clothing numbers, jeans W/L, EU/UK/US shoe sizes, kids' ages (months/years) and kids' heights (cm). The mapped category decides what a bare number means ("42" is a shoe size under Shoes, an EU clothing size under Clothing).
+- **Conditions:** Vinted's five conditions with their usual label per language.
+
+**Matching is deterministic** (no AI, no network): text is normalized (case, accents, punctuation), then matched on exact localized paths, labels and synonyms in any supported language, light plural stemming and Levenshtein fuzzy matching for typos. Each field gets a result with the stable internal `key`, the localized `label`, a `confidence` (0–1), the `method` (`exact`, `label`, `synonym`, `alias`, `partial`, `fuzzy`, `parsed`, `context`, `enum`) and `needsReview`. The **original text is always kept**. Nothing matched → `status: "unmapped"` and flagged for review. Ambiguous matches (e.g. "Trainers" without women's/men's) and confidence below 0.75 are flagged too, with alternatives where useful.
+
+Where it shows up:
+
+| Place | What you get |
+|---|---|
+| Review UI | A chip under brand / size / category (✓ mapped, ≈ check, ⚠ unmapped) with the localized label and confidence. Condition options and category suggestions are in the session's language. A hint lists fields to check in Vinted |
+| API | `items[].taxonomy` in every session response; `GET /api/taxonomy`, `POST /api/taxonomy/map` |
+| Export | `listing.json` → `taxonomy` + `locale`; `listing.md` → a "Vinted taxonomy" section |
+| Assisted lister / dry-run plan | `plan.taxonomy`, `fields.categoryLabel` / `brandLabel` / `sizeLabel` / `localizedConditionLabel` (what the form filler types into Vinted's pickers), plus a manual step for every unmapped or low-confidence field. `fields.conditionLabel` stays English for compatibility |
+| CLI | `video-2-vinted taxonomy` |
+
+> **Honesty note:** this is a best-effort taxonomy for **drafting**, modelled on how Vinted's catalog is commonly organised. It is **not** an official Vinted catalog export, and it was **not** built by scraping Vinted. Vinted's real catalog ids aren't public or stable, so the keys are internal slugs (`women/clothing/dresses`, `brand:levis`, `shoe_eu:42`), never made-up numeric ids. Labels are the usual wording in each language but may differ from Vinted's current UI. Always confirm category, brand and size in Vinted's own pickers. The approval gate is unchanged: mapping never approves, lists or blocks anything.
+
+## Price comps
+
+`PriceCompsProvider` (`src/pricing/`) suggests `min / recommended / max` for an item from its taxonomy category, brand and condition, with a `reasoning`, `confidence` and `source`.
+
+- **Offline helper (default, always works, no network):** a small bundled table of typical second-hand price ranges in EUR per category (good condition, mid-market brand). It is adjusted by condition (new with tags ×1.5 … satisfactory ×0.65), brand tier (budget ×0.7, premium ×1.6, luxury ×4, unknown brand ×1, no brand ×0.9) and converted with **fixed** reference rates (GBP, PLN, USD, …). Results are rounded to sensible listing prices and are fully deterministic.
+  > The table is hand-picked **rough guidance, not live market data**, and not scraped from Vinted. Treat it as a sanity check.
+- **External provider (optional, bring your own):** set `VIDEO_2_VINTED_PRICE_COMPS_URL` (and optionally `…_KEY`, `…_TIMEOUT_MS`). It's only used when configured. It gets `POST` JSON `{ category, categoryKey, brand, condition, currency, language, domain, title }` and must answer `{ min, recommended, max, currency?, comps?, confidence?, reasoning?, source? }` (or the same under `suggestion`). It times out after 3 s by default. On **any** problem (timeout, HTTP error, bad JSON, wrong currency, invalid URL, key over plain http to a non-local host) the offline helper answers instead, and `fallbackReason` says why. The key is never logged, returned or shown, and `/api/health` only reports `priceComps.external: true`.
+- **Never overwrites your price:** suggestions are stored on the item (`priceComps`) and shown next to the price field with their source. **Apply** copies them into the form, and nothing is saved until you click Save. `price --apply` / `POST …/price-comps { apply: true }` only fill prices you haven't edited yourself. Applying is a normal edit, so an approved item goes back to `pending`. Storing a suggestion changes neither price nor status.
+- **Where:** `💡 Suggest price` per item and `💡 Suggest prices` for the session in the UI; `video-2-vinted price`, `analyze --comps`; the API endpoints below. Exports include the last suggestion.
+
 ## Review UI & REST API
 
 `pnpm cli review` serves the built UI and a local REST API on `127.0.0.1:5174`. For UI development, `pnpm dev` runs the API (watch mode) on `:5174` and the Vite dev server on `:5173`, which proxies `/api`.
@@ -201,9 +265,15 @@ What each step did is recorded per frame in `processing` (`crop`, `angleDeg`, `b
 | Method & path | Purpose |
 |---|---|
 | `GET /api/health` | Version, configured providers, detected browser |
-| `GET /api/sessions` · `GET /api/sessions/:id` | Session summaries · full session (`photoCap` = max photos per item; items include the effective `listing` and `approvalProblems`) |
+| `GET /api/sessions` · `GET /api/sessions/:id` | Session summaries · full session (`photoCap` = max photos per item; `resolvedLocale` = effective domain/language/currency; items include the effective `listing`, `approvalProblems`, `taxonomy` and the last `priceComps` suggestion) |
+| `PATCH /api/sessions/:id` | `{ name?, locale?: { domain?, language?, currency? } }`: set the listing locale (`null` clears a field back to the domain default; unsupported language → 400) |
+| `GET /api/taxonomy?language=de` (or `?domain=vinted.de`) | Built-in taxonomy: supported languages and domains, localized categories, conditions, size systems, brands |
+| `POST /api/taxonomy/map` | `{ category?, brand?, size?, condition?, language?, domain? }` → mapping (key, localized label, confidence, method, needsReview) |
+| `POST /api/sessions/:id/items/:itemId/price-comps` | Suggest a price for one item; stored as `priceComps`, price and status unchanged (400 if the item has no listing yet) |
+| `POST /api/sessions/:id/price-comps` | `{ itemIds?, apply? }`: suggestions for many items; `apply` only fills prices you haven't edited |
+| `POST /api/price-comps` | Free-form `{ category?, brand?, condition?, currency?, domain?, language?, title? }` → suggestion |
 | `POST /api/sessions/ingest` | `multipart/form-data` (`video` file **or** `path`, plus `options`/`hints` JSON, `analyze`, `provider`, `name`) or JSON `{ path, options, analyze, provider, hints }` |
-| `POST /api/sessions/:id/analyze` | `{ provider?, model?, scope?, itemIds?, hints? }` |
+| `POST /api/sessions/:id/analyze` | `{ provider?, model?, scope?, itemIds?, hints?: { language?, currency?, domain?, notes? }, comps? }` (explicit hints are stored as the session locale; `comps: true` also stores a price suggestion per item) |
 | `PATCH /api/sessions/:id/items/:itemId` | `{ fields?, status?: pending\|approved\|rejected, frames?: [{id, selected}], frameOrder?: [ids], moveFrame?: {id, delta}, frameVariants?: [{id, variant: processed\|original}] }` (switching a photo variant re-pends an approved item; selecting more photos than `photoCap` → **422 `photo_cap`**) |
 | `POST /api/sessions/:id/reextract` | `{ options?: {…partial extraction options}, itemIds?, force? }` → `{ session, mode, updated, added, removed, frozen }`; **409 `reextract_conflict`** with the at-risk items in `details` |
 | `POST /api/batches` | Multi-video ingest. `multipart/form-data` (`video` × n and/or `path` × n, plus `options`/`hints` JSON, `analyze`, `provider`, `name`, `wait`) or JSON `{ paths: [...], options?, analyze?, provider?, hints?, name?, wait? }`. Returns `202 { batch }` and processes in the background (`wait: true` → `201` when finished) |
@@ -211,7 +281,7 @@ What each step did is recorded per frame in `processing` (`crop`, `angleDeg`, `b
 | `POST /api/sessions/:id/items/:itemId/split` | `{ atFrameIndex }` or `{ atSec }`; the frames from that point on become a new item |
 | `POST /api/sessions/:id/items/merge` | `{ itemIds: [a, b] }` (adjacent items only; the merged selection is capped at `photoCap`) |
 | `POST /api/sessions/:id/export` | Export approved items (`{ itemIds?, keepStatus? }`); **400** if none are approved or any requested item isn't |
-| `POST /api/sessions/:id/list` | `{ mode: dry-run\|assisted\|draft, domain?, itemIds? }`; same gate. Dry-run returns the plan, browser modes return `202 { job }` |
+| `POST /api/sessions/:id/list` | `{ mode: dry-run\|assisted\|draft, domain?, itemIds? }` (domain defaults to the session's); same gate. Dry-run returns the plan (with taxonomy and localized labels), browser modes return `202 { job }` |
 | `GET /api/jobs/:jobId` | Poll a browser listing job |
 | `GET /api/sessions/:id/frames/:filename` | Frame JPGs (processed, original and label crops) |
 
@@ -228,11 +298,14 @@ src/
   pipeline/   ffprobe/ffmpeg runner, motion segmentation, Laplacian sharpness, ingest, batches, re-extract,
               image analysis (detect.ts crop/skew, tone.ts normalization, labels.ts tag detection, enhance.ts)
   providers/  VisionProvider interface, fetch-based OpenAI/Anthropic/Gemini/Ollama adapters, Mock, analyze
+  taxonomy/   built-in offline Vinted taxonomy (categories, brands, sizes, conditions × 9 languages) + deterministic matcher
+  pricing/    PriceCompsProvider: offline reference table, optional external HTTP provider, fallback, session helpers
   listers/    ListingAdapter interface, Export adapter, Playwright Vinted lister, runner (gate + status updates)
   server/     Hono REST API + static UI serving (@hono/node-server)
   cli/        commander CLI
 web/          React + Vite review UI
-tests/        Vitest: real ffmpeg pipeline + photo processing, batches/re-extract, providers, REST API, listers (incl. headless-Chrome form fill)
+tests/        Vitest: real ffmpeg pipeline + photo processing, batches/re-extract, providers, REST API, listers (incl. headless-Chrome form fill),
+              taxonomy mapping, price comps (mocked fetch, never real network), locale/language API + CLI
 ```
 
 Workspace layout (`.video-2-vinted/`, gitignored):
@@ -254,6 +327,7 @@ Please read this honestly:
 - **Human-in-the-loop by design.** The default `assisted` mode only does what you'd do by hand: it opens *your own* logged-in browser, attaches the photos you approved and types the text you approved. **You** review every form, solve any CAPTCHA, and click Upload. It never auto-publishes, never bypasses CAPTCHAs or bot detection, and handles one item at a time at human pace.
 - **Two gates.** Items must be explicitly `approved` in the review UI. The API *and* each lister refuse anything else, so nothing you haven't reviewed can be posted.
 - **Your login stays yours.** You log in manually in a real browser window. Cookies live only in your local browser profile (`~/.config/video-2-vinted/browser-profile`). The tool never sees or stores your password.
+- **No scraping for data.** The taxonomy and the price reference table are built-in, hand-made data. The tool never crawls Vinted for categories or prices. If you plug in an external price-comps service, make sure it gets its data legitimately.
 - **Accuracy is your responsibility.** AI drafts can be wrong about brands, sizes, materials or flaws. Check every listing. Misdescribed items lead to disputes.
 - **Vinted's markup changes.** Form selectors are best-effort, and anything that can't be filled is flagged so you can do it by hand. If you prefer zero browser automation, use `export` and upload manually.
 
