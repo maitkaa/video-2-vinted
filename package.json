@@ -1,0 +1,58 @@
+{
+  "name": "video-2-vinted",
+  "version": "0.1.0",
+  "description": "Turn one continuous video of items on a table into reviewed, approved Vinted listing drafts — BYOK AI vision, local review UI, human-in-the-loop listing.",
+  "license": "MIT",
+  "author": "Mait Kaasik",
+  "type": "module",
+  "bin": {
+    "video-2-vinted": "dist/cli/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.12"
+  },
+  "scripts": {
+    "cli": "tsx src/cli/index.ts",
+    "dev": "concurrently -k -n api,web -c blue,magenta \"tsx watch src/cli/index.ts review --no-open --port 5174\" \"vite --config web/vite.config.ts\"",
+    "build": "node -e \"require('fs').rmSync('dist', { recursive: true, force: true })\" && pnpm build:server && pnpm build:web",
+    "build:server": "tsc -p tsconfig.build.json && node -e \"require('fs').chmodSync('dist/cli/index.js', 0o755)\"",
+    "build:web": "vite build --config web/vite.config.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p web/tsconfig.json --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "keywords": [
+    "vinted",
+    "ffmpeg",
+    "listing",
+    "ai",
+    "vision",
+    "playwright",
+    "resale"
+  ],
+  "dependencies": {
+    "@hono/node-server": "^2.2.0",
+    "commander": "^15.1.0",
+    "hono": "^5.0.5",
+    "playwright-core": "^1.66.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "concurrently": "^10.1.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2"
+  }
+}
