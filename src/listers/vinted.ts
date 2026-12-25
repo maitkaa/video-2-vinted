@@ -116,10 +116,11 @@ export async function fillVintedForm(page: Page, plan: ListingPlan): Promise<str
 
   await fillField(page, "title", SELECTORS.title, plan.fields.title, notes);
   await fillField(page, "description", SELECTORS.description, plan.fields.description, notes);
-  await pickDropdown(page, "Category", SELECTORS.category, plan.fields.category, notes);
-  await pickDropdown(page, "Brand", SELECTORS.brand, plan.fields.brand, notes);
-  await pickDropdown(page, "Size", SELECTORS.size, plan.fields.size, notes);
-  await pickDropdown(page, "Condition", SELECTORS.condition, plan.fields.conditionLabel, notes);
+  // Taxonomy-mapped, localized labels (fall back to the text as written when unmapped).
+  await pickDropdown(page, "Category", SELECTORS.category, plan.fields.categoryLabel ?? plan.fields.category, notes);
+  await pickDropdown(page, "Brand", SELECTORS.brand, plan.fields.brandLabel ?? plan.fields.brand, notes);
+  await pickDropdown(page, "Size", SELECTORS.size, plan.fields.sizeLabel ?? plan.fields.size, notes);
+  await pickDropdown(page, "Condition", SELECTORS.condition, plan.fields.localizedConditionLabel ?? plan.fields.conditionLabel, notes);
   await fillField(page, "price", SELECTORS.price, plan.fields.price, notes);
   return notes;
 }

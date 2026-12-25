@@ -3,11 +3,14 @@ import {
   ListingEditsSchema,
   UserStatusSchema,
   mergeListing,
+  resolveLocale,
   type Frame,
   type Item,
   type ListingDraft,
+  type ResolvedLocale,
   type Session,
 } from "../types/index.js";
+import { mapListingTaxonomy, type ListingTaxonomy } from "../taxonomy/map.js";
 import { AppError, NotFoundError, UnapprovedItemError } from "../util/errors.js";
 import { nowIso, shortId } from "../util/misc.js";
 import { pickSharpest } from "../pipeline/select.js";
@@ -87,6 +90,20 @@ export function renumberItems(session: Session): void {
 export function effectiveListing(item: Item, currency?: string): ListingDraft | null {
   if (!item.draft && Object.keys(item.edits).length === 0) return null;
   return mergeListing(item.draft, item.edits, currency ? { currency } : {});
+}
+
+/**
+ * The session's effective locale: its stored explicit choices, then the domain defaults. Pass `domain` to resolve
+ * for another listing domain (an explicit session language still wins over that domain's default).
+ */
+export function sessionLocale(session: Pick<Session, "locale">, opts: { domain?: string; env?: NodeJS.ProcessEnv } = {}): ResolvedLocale {
+  return resolveLocale(opts.domain ? { domain: opts.domain } : {}, session.locale ?? {}, opts.env ?? process.env);
+}
+
+/** Taxonomy mapping of an item's effective listing, labelled in `language`; null if there is no listing yet. */
+export function itemTaxonomy(item: Item, language: ResolvedLocale["taxonomyLanguage"]): ListingTaxonomy | null {
+  const listing = effectiveListing(item);
+  return listing ? mapListingTaxonomy(listing, language) : null;
 }
 
 /** Reasons an item cannot be approved yet (empty = approvable). Pass the session's photo cap to check it too. */

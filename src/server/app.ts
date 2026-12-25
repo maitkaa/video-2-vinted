@@ -6,7 +6,18 @@ import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
-import { ExtractOptionsSchema, ProviderHintsSchema, type Batch, type Item, type ListerResult, type Session } from "../types/index.js";
+import {
+  ConditionSchema,
+  ExtractOptionsSchema,
+  ListingLanguageSchema,
+  ProviderHintsSchema,
+  canonicalDomain,
+  resolveLocale,
+  type Batch,
+  type Item,
+  type ListerResult,
+  type Session,
+} from "../types/index.js";
 import {
   ItemPatchSchema,
   MergeSchema,
@@ -14,16 +25,21 @@ import {
   applyItemPatch,
   approvalProblems,
   effectiveListing,
+  itemTaxonomy,
   mergeItems,
   photoCap,
   selectApprovedItems,
+  sessionLocale,
   splitItem,
 } from "../store/operations.js";
+import { mapListingTaxonomy, taxonomyCatalog } from "../taxonomy/map.js";
+import { createPriceCompsProvider, priceCompsRequest, priceCompsStatus, type PriceCompsProvider } from "../pricing/index.js";
+import { suggestItemPrice, suggestSessionPrices } from "../pricing/session.js";
 import { summarizeSession, type WorkspaceStore } from "../store/store.js";
 import { ingestVideo } from "../pipeline/ingest.js";
 import { createBatch, runBatch } from "../pipeline/batch.js";
 import { ReextractRequestSchema, reextractSession } from "../pipeline/reextract.js";
-import { AnalyzeRequestSchema, analyzeSession } from "../providers/analyze.js";
+import { AnalyzeRequestSchema, analyzeSession, applySessionLocale, explicitLocale } from "../providers/analyze.js";
 import { PROVIDER_NAMES, createProvider, resolveProviderName } from "../providers/factory.js";
 import { ExportAdapter } from "../listers/export.js";
 import { VINTED_LIST_MODES, VintedPlaywrightLister, type VintedListMode } from "../listers/vinted.js";
@@ -42,6 +58,8 @@ export interface AppOptions {
   exportDir?: string;
   /** Override how Vinted listers are created (tests, custom adapters). */
   listerFactory?: (mode: VintedListMode, domain: string | undefined) => ListingAdapter;
+  /** Override the price-comps helper (tests). Default: from env (offline, or external with offline fallback). */
+  priceComps?: PriceCompsProvider;
   log?: (message: string) => void;
 }
 
@@ -76,25 +94,81 @@ export function findUiDir(): string | null {
 }
 
 /**
- * Session as returned by the API: each item gets its effective listing + approval blockers, and the session
- * reports its per-item photo cap (`photoCap` = `options.maxFrames`).
+ * Session as returned by the API: each item gets its effective listing, approval blockers and taxonomy mapping
+ * (labelled in the session's language); the session reports its per-item photo cap (`photoCap` =
+ * `options.maxFrames`) and its effective locale (`resolvedLocale`).
  */
-export function serializeSession(session: Session) {
+export function serializeSession(session: Session, env: NodeJS.ProcessEnv = process.env) {
   const cap = photoCap(session);
+  const resolvedLocale = sessionLocale(session, { env });
   return {
     ...session,
     photoCap: cap,
+    resolvedLocale,
     items: session.items.map((item: Item) => {
       let listing = null;
       let listingError: string | null = null;
+      let taxonomy = null;
       try {
         listing = effectiveListing(item);
+        taxonomy = itemTaxonomy(item, resolvedLocale.taxonomyLanguage);
       } catch (err) {
         listingError = errorMessage(err);
       }
-      return { ...item, listing, listingError, approvalProblems: approvalProblems(item, cap) };
+      return { ...item, listing, listingError, taxonomy, approvalProblems: approvalProblems(item, cap) };
     }),
   };
+}
+
+const NullableLocaleSchema = z
+  .object({
+    domain: z.string().min(1).max(200).nullable().optional(),
+    language: ListingLanguageSchema.nullable().optional(),
+    currency: z.string().regex(/^[A-Za-z]{3}$/, "ISO 4217 currency code, e.g. EUR").nullable().optional(),
+  })
+  .strict();
+
+const SessionPatchSchema = z
+  .object({
+    name: z.string().trim().min(1).max(120).optional(),
+    /** Explicit locale choices; `null` clears a field (back to the domain default). */
+    locale: NullableLocaleSchema.optional(),
+  })
+  .strict();
+
+const TaxonomyMapSchema = z.object({
+  category: z.string().max(200).nullable().optional(),
+  brand: z.string().max(80).nullable().optional(),
+  size: z.string().max(40).nullable().optional(),
+  condition: ConditionSchema.optional(),
+  language: ListingLanguageSchema.optional(),
+  domain: z.string().optional(),
+});
+
+const PriceCompsSchema = z.object({
+  category: z.string().max(200).nullable().optional(),
+  brand: z.string().max(80).nullable().optional(),
+  size: z.string().max(40).nullable().optional(),
+  condition: ConditionSchema.default("good"),
+  currency: z.string().regex(/^[A-Za-z]{3}$/).optional(),
+  language: ListingLanguageSchema.optional(),
+  domain: z.string().optional(),
+  title: z.string().max(200).optional(),
+});
+
+const SessionPriceCompsSchema = z.object({
+  itemIds: z.array(z.string()).optional(),
+  /** Write suggestions into prices of items whose price you haven't edited (never overwrites your edits). */
+  apply: z.boolean().default(false),
+});
+
+function safeDomain(domain: string | undefined): string | undefined {
+  if (!domain) return undefined;
+  try {
+    return canonicalDomain(domain);
+  } catch {
+    throw new AppError(`Invalid Vinted domain: ${domain}`, 400, "validation_error");
+  }
 }
 
 const IngestJsonSchema = z.object({
@@ -156,6 +230,14 @@ export function createApp(opts: AppOptions): Hono {
   const reextracting = new Set<string>();
   const makeLister =
     opts.listerFactory ?? ((mode: VintedListMode, domain: string | undefined) => new VintedPlaywrightLister({ mode, domain }));
+  const priceComps = () => opts.priceComps ?? createPriceCompsProvider({ env });
+  const serialize = (s: Session) => serializeSession(s, env);
+  /** Persist explicit locale hints (language / domain / currency) on a freshly ingested session. */
+  const persistLocale = async (id: string, hints: z.infer<typeof ProviderHintsSchema>) => {
+    const chosen = explicitLocale(hints);
+    if (Object.keys(chosen).length === 0) return store.get(id);
+    return store.update(id, (s) => void applySessionLocale(s, chosen));
+  };
 
   const app = new Hono();
 
@@ -184,6 +266,8 @@ export function createApp(opts: AppOptions): Hono {
             : !!env[{ openai: "OPENAI_API_KEY", anthropic: "ANTHROPIC_API_KEY", gemini: "GEMINI_API_KEY" }[name]],
       })),
       vintedDomain: env.VINTED_DOMAIN || "https://www.vinted.com",
+      defaultLocale: resolveLocale({}, {}, env),
+      priceComps: priceCompsStatus(env),
       browser: detectBrowser(env),
       ui: !!uiDir,
     }),
@@ -191,7 +275,66 @@ export function createApp(opts: AppOptions): Hono {
 
   app.get("/api/sessions", async (c) => c.json({ sessions: await store.summaries() }));
 
-  app.get("/api/sessions/:id", async (c) => c.json({ session: serializeSession(await store.get(c.req.param("id"))) }));
+  app.get("/api/sessions/:id", async (c) => c.json({ session: serialize(await store.get(c.req.param("id"))) }));
+
+  /** Rename a session and/or set its listing locale (domain, language, currency). */
+  app.patch("/api/sessions/:id", async (c) => {
+    const patch = SessionPatchSchema.parse(await jsonBody(c));
+    const domain = patch.locale?.domain ? safeDomain(patch.locale.domain) : patch.locale?.domain;
+    const session = await store.update(c.req.param("id"), (s) => {
+      if (patch.name) s.name = patch.name;
+      if (patch.locale) {
+        const next: Record<string, string> = { ...s.locale };
+        const fields = { domain, language: patch.locale.language, currency: patch.locale.currency?.toUpperCase() ?? patch.locale.currency };
+        for (const [k, v] of Object.entries(fields)) {
+          if (v === null) delete next[k];
+          else if (v !== undefined) next[k] = v;
+        }
+        s.locale = Object.keys(next).length ? (next as Session["locale"]) : undefined;
+      }
+    });
+    return c.json({ session: serialize(session) });
+  });
+
+  /** Built-in taxonomy (supported languages/domains, localized categories, conditions, size systems, brands). */
+  app.get("/api/taxonomy", (c) => {
+    const langParam = c.req.query("language");
+    const language = langParam ? ListingLanguageSchema.parse(langParam) : resolveLocale({ domain: safeDomain(c.req.query("domain")) }, {}, env).taxonomyLanguage;
+    return c.json({ taxonomy: taxonomyCatalog(language) });
+  });
+
+  /** Map free-text category / brand / size / condition onto the built-in taxonomy. */
+  app.post("/api/taxonomy/map", async (c) => {
+    const req = TaxonomyMapSchema.parse(await jsonBody(c));
+    const locale = resolveLocale({ domain: safeDomain(req.domain), language: req.language }, {}, env);
+    const mapping = mapListingTaxonomy({ category: req.category ?? null, brand: req.brand ?? null, size: req.size ?? null, condition: req.condition ?? "good" }, locale.taxonomyLanguage);
+    if (!req.condition) mapping.condition = { ...mapping.condition, status: "empty", original: null, key: null, label: null, confidence: 0, method: null };
+    return c.json({ taxonomy: mapping, locale });
+  });
+
+  /** Free-form price suggestion (no session needed). */
+  app.post("/api/price-comps", async (c) => {
+    const req = PriceCompsSchema.parse(await jsonBody(c));
+    const locale = resolveLocale({ domain: safeDomain(req.domain), language: req.language, currency: req.currency }, {}, env);
+    const request = priceCompsRequest(
+      { category: req.category ?? null, brand: req.brand ?? null, size: req.size ?? null, condition: req.condition, title: req.title ?? "", currency: locale.currency },
+      locale,
+    );
+    return c.json({ suggestion: await priceComps().suggest(request), locale });
+  });
+
+  /** Suggest (and store as `priceComps`) prices for a session's items; `apply` never overwrites a price you edited. */
+  app.post("/api/sessions/:id/price-comps", async (c) => {
+    const req = SessionPriceCompsSchema.parse(await jsonBody(c));
+    const out = await suggestSessionPrices(store, c.req.param("id"), { itemIds: req.itemIds, apply: req.apply, provider: priceComps(), env });
+    return c.json({ session: serialize(out.session), suggestions: out.suggestions });
+  });
+
+  /** Suggest a price for one item (stored as `priceComps`; the item's price is NOT changed). */
+  app.post("/api/sessions/:id/items/:itemId/price-comps", async (c) => {
+    const out = await suggestItemPrice(store, c.req.param("id"), c.req.param("itemId"), { provider: priceComps(), env });
+    return c.json({ session: serialize(out.session), suggestion: out.suggestion, current: out.current });
+  });
 
   app.delete("/api/sessions/:id", async (c) => {
     const id = c.req.param("id");
@@ -249,13 +392,14 @@ export function createApp(opts: AppOptions): Hono {
       if (uploaded) await rm(store.sessionDir(id), { recursive: true, force: true });
       throw err;
     }
+    session = await persistLocale(session.id, input.hints);
     let analysis = null;
     if (provider) {
-      const outcome = await analyzeSession(store, session.id, provider, { scope: "pending", hints: input.hints }, log);
+      const outcome = await analyzeSession(store, session.id, provider, { scope: "pending", hints: input.hints }, log, { priceComps: priceComps() });
       session = outcome.session;
       analysis = { analyzed: outcome.analyzed.length, failed: outcome.failed };
     }
-    return c.json({ session: serializeSession(session), analysis }, 201);
+    return c.json({ session: serialize(session), analysis }, 201);
   });
 
   app.post("/api/sessions/:id/reextract", async (c) => {
@@ -266,7 +410,7 @@ export function createApp(opts: AppOptions): Hono {
     reextracting.add(id);
     try {
       const out = await reextractSession(store, id, req, log);
-      return c.json({ session: serializeSession(out.session), mode: out.mode, updated: out.updated, added: out.added, removed: out.removed, frozen: out.frozen, options: out.options });
+      return c.json({ session: serialize(out.session), mode: out.mode, updated: out.updated, added: out.added, removed: out.removed, frozen: out.frozen, options: out.options });
     } finally {
       reextracting.delete(id);
     }
@@ -336,7 +480,10 @@ export function createApp(opts: AppOptions): Hono {
     const batch = await createBatch(store, { videos, name: input.name, options: input.options });
     const done = runBatch(store, batch.id, {
       onProgress: log,
-      afterSession: provider ? (s) => analyzeSession(store, s.id, provider, { scope: "pending", hints: input.hints }, log) : undefined,
+      afterSession: async (s) => {
+        await persistLocale(s.id, input.hints);
+        if (provider) await analyzeSession(store, s.id, provider, { scope: "pending", hints: input.hints }, log, { priceComps: priceComps() });
+      },
     });
     if (input.wait) return c.json(await batchView(await done), 201);
     done.catch((err) => log(`Batch ${batch.id} failed: ${errorMessage(err)}`));
@@ -348,9 +495,9 @@ export function createApp(opts: AppOptions): Hono {
     await store.get(id);
     const req = AnalyzeRequestSchema.parse(await jsonBody(c));
     const provider = createProvider(req.provider, { env, model: req.model });
-    const outcome = await analyzeSession(store, id, provider, req, log);
+    const outcome = await analyzeSession(store, id, provider, req, log, { priceComps: priceComps() });
     return c.json({
-      session: serializeSession(outcome.session),
+      session: serialize(outcome.session),
       provider: `${provider.name}:${provider.model}`,
       analyzed: outcome.analyzed,
       failed: outcome.failed,
@@ -361,21 +508,21 @@ export function createApp(opts: AppOptions): Hono {
   app.patch("/api/sessions/:id/items/:itemId", async (c) => {
     const patch = ItemPatchSchema.parse(await jsonBody(c));
     const session = await store.update(c.req.param("id"), (s) => void applyItemPatch(s, c.req.param("itemId"), patch));
-    return c.json({ session: serializeSession(session) });
+    return c.json({ session: serialize(session) });
   });
 
   app.post("/api/sessions/:id/items/merge", async (c) => {
     const { itemIds } = MergeSchema.parse(await jsonBody(c));
     let mergedId = "";
     const session = await store.update(c.req.param("id"), (s) => void (mergedId = mergeItems(s, itemIds[0], itemIds[1]).id));
-    return c.json({ session: serializeSession(session), itemId: mergedId });
+    return c.json({ session: serialize(session), itemId: mergedId });
   });
 
   app.post("/api/sessions/:id/items/:itemId/split", async (c) => {
     const at = SplitSchema.parse(await jsonBody(c));
     let ids: string[] = [];
     const session = await store.update(c.req.param("id"), (s) => void (ids = splitItem(s, c.req.param("itemId"), at).map((i) => i.id)));
-    return c.json({ session: serializeSession(session), itemIds: ids });
+    return c.json({ session: serialize(session), itemIds: ids });
   });
 
   app.post("/api/sessions/:id/export", async (c) => {
@@ -383,18 +530,20 @@ export function createApp(opts: AppOptions): Hono {
     const req = ExportRequestSchema.parse(await jsonBody(c));
     const adapter = new ExportAdapter({ outDir: opts.exportDir });
     const outcome = await runLister(store, id, adapter, { itemIds: req.itemIds, keepStatus: req.keepStatus, log });
-    return c.json({ session: serializeSession(outcome.session), results: outcome.results, outDir: path.join(adapter.outDir, id) });
+    return c.json({ session: serialize(outcome.session), results: outcome.results, outDir: path.join(adapter.outDir, id) });
   });
 
   app.post("/api/sessions/:id/list", async (c) => {
     const id = c.req.param("id");
     const req = ListRequestSchema.parse(await jsonBody(c));
     // Gate before doing anything (also re-checked inside runLister and the adapter itself).
-    selectApprovedItems(await store.get(id), req.itemIds);
-    const adapter = makeLister(req.mode, req.domain);
+    const current = await store.get(id);
+    selectApprovedItems(current, req.itemIds);
+    // Default to the session's chosen domain (then $VINTED_DOMAIN inside the lister).
+    const adapter = makeLister(req.mode, req.domain || current.locale?.domain);
     if (req.mode === "dry-run") {
       const outcome = await runLister(store, id, adapter, { itemIds: req.itemIds, log });
-      return c.json({ session: serializeSession(outcome.session), results: outcome.results });
+      return c.json({ session: serialize(outcome.session), results: outcome.results });
     }
     if ([...jobs.values()].some((j) => j.status === "running")) {
       throw new AppError("A browser listing job is already running (the browser profile can only be used once at a time)", 409, "busy");

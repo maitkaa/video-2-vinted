@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { ListingDraftSchema, ListingEditsSchema, VINTED_LIMITS } from "./listing.js";
+import { ListingDraftSchema, ListingEditsSchema, ListingLanguageSchema, PriceSuggestionSchema, VINTED_LIMITS } from "./listing.js";
 
 export const REVIEW_STATUSES = ["pending", "approved", "rejected", "listed", "exported"] as const;
 export const ReviewStatusSchema = z.enum(REVIEW_STATUSES);
@@ -186,6 +186,8 @@ export const ItemSchema = z.object({
   analyzedAt: z.string().nullable().default(null),
   error: z.string().nullable().default(null),
   results: z.array(ListerResultSchema).default([]),
+  /** Last price-comps suggestion for this item (shown next to the price; only applied by an explicit user action). */
+  priceComps: PriceSuggestionSchema.nullable().optional(),
   updatedAt: z.string(),
 });
 export type Item = z.infer<typeof ItemSchema>;
@@ -199,6 +201,19 @@ export const LogEntrySchema = z.object({
 });
 export type LogEntry = z.infer<typeof LogEntrySchema>;
 
+/** Explicit locale choices for a session (optional; missing fields fall back to the domain / env defaults). */
+export const SessionLocaleSchema = z
+  .object({
+    domain: z.string().min(1).max(200).optional(),
+    language: ListingLanguageSchema.optional(),
+    currency: z
+      .string()
+      .regex(/^[A-Za-z]{3}$/, "ISO 4217 currency code, e.g. EUR")
+      .transform((c) => c.toUpperCase())
+      .optional(),
+  })
+  .strict();
+
 export const SessionSchema = z.object({
   version: z.literal(1),
   id: z.string(),
@@ -209,6 +224,8 @@ export const SessionSchema = z.object({
   updatedAt: z.string(),
   video: VideoInfoSchema,
   options: ExtractOptionsSchema,
+  /** Listing domain / language / currency chosen for this session (absent in older sessions). */
+  locale: SessionLocaleSchema.optional(),
   items: z.array(ItemSchema),
   logs: z.array(LogEntrySchema).default([]),
 });

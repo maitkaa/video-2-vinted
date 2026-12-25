@@ -9,6 +9,7 @@ import {
   type Price,
   type ProviderHints,
 } from "./listing.js";
+import { matchConditionText } from "../taxonomy/condition-match.js";
 
 /** Collapse whitespace and clamp to `max` chars, preferring a word boundary. */
 export function clampText(value: string, max: number, { singleLine = false } = {}): string {
@@ -92,6 +93,9 @@ export function normalizeCondition(value: unknown, fallback: Condition = "good")
   const key = value.trim().toLowerCase().replace(/[\s-]+/g, "_");
   const direct = ConditionSchema.safeParse(key);
   if (direct.success) return direct.data;
+  // Localized labels / synonyms from the built-in taxonomy (e.g. "Sehr gut", "Neuf avec étiquette", "Labai geras").
+  const localized = matchConditionText(value);
+  if (localized) return localized.condition;
   for (const [re, cond] of CONDITION_SYNONYMS) if (re.test(value)) return cond;
   return fallback;
 }

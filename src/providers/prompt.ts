@@ -1,5 +1,11 @@
 import { readFile } from "node:fs/promises";
-import { VINTED_CONDITIONS, VINTED_LIMITS, type ProviderHints } from "../types/index.js";
+import { LANGUAGE_NAMES, VINTED_CONDITIONS, VINTED_LIMITS, normalizeListingLanguage, type ProviderHints } from "../types/index.js";
+import { categoryLabel, leafCategories } from "../taxonomy/categories.js";
+
+/** Canonical English leaf paths offered to the model so its category maps cleanly onto the built-in taxonomy. */
+const CATEGORY_HINT = leafCategories()
+  .map((e) => categoryLabel(e.key, "en"))
+  .join("; ");
 import type { VisionImage } from "./types.js";
 
 export const SYSTEM_PROMPT =
@@ -9,6 +15,11 @@ export const SYSTEM_PROMPT =
 /** Number of zoomed label/tag crops among the images (they are always sent last). */
 export function labelCount(images: readonly VisionImage[]): number {
   return images.filter((i) => i.role === "label").length;
+}
+
+function langName(language: string): string {
+  const lang = normalizeListingLanguage(language);
+  return lang ? ` (${LANGUAGE_NAMES[lang]})` : "";
 }
 
 export function buildUserPrompt(hints: ProviderHints = {}, imageCount = 1, labelImages = 0): string {
@@ -22,7 +33,7 @@ export function buildUserPrompt(hints: ProviderHints = {}, imageCount = 1, label
         "Read them carefully: take brand, size and material composition from them when legible (they beat guesses from the photos). " +
         "Copy the legible label text verbatim into labelInfo.text; never invent text you cannot read."
       : "",
-    `Write the listing in language "${language}". Prices in ${currency}, realistic for the second-hand market.`,
+    `Write the listing in language "${language}"${langName(language)}: title, description, colours, materials and flaws in that language. Prices in ${currency}, realistic for the second-hand market.`,
     "Read visible labels/tags for brand, size and materials. Note any visible flaws honestly.",
     hints.notes ? `Seller notes: ${hints.notes}` : "",
     "Return ONLY a JSON object with exactly these keys:",
@@ -30,7 +41,7 @@ export function buildUserPrompt(hints: ProviderHints = {}, imageCount = 1, label
     `  "title": string (max ${VINTED_LIMITS.titleMaxLength} chars, e.g. "Brand – item type – colour – size"),`,
     `  "description": string (max ${VINTED_LIMITS.descriptionMaxLength} chars, friendly, factual, mention measurements if visible),`,
     '  "brand": string | null,',
-    '  "category": string | null (Vinted-style path, e.g. "Women > Clothing > Dresses"),',
+    '  "category": string | null (Vinted-style path in English, e.g. "Women > Clothing > Dresses"; prefer one of: ' + CATEGORY_HINT + "),",
     '  "size": string | null,',
     `  "condition": one of ${VINTED_CONDITIONS.map((c) => `"${c}"`).join(" | ")},`,
     '  "colors": string[],',

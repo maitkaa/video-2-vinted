@@ -4,17 +4,34 @@ import { spawn } from "node:child_process";
 import { createInterface } from "node:readline/promises";
 import { Command, InvalidArgumentError, Option } from "commander";
 import { WorkspaceStore, summarizeSession } from "../store/store.js";
-import { effectiveListing, selectApprovedItems } from "../store/operations.js";
+import { effectiveListing, itemTaxonomy, selectApprovedItems, sessionLocale } from "../store/operations.js";
+import { mapListingTaxonomy, taxonomyCatalog, type TaxonomyMatch } from "../taxonomy/map.js";
+import { createPriceCompsProvider, priceCompsRequest } from "../pricing/index.js";
+import { suggestSessionPrices } from "../pricing/session.js";
 import { ingestVideo } from "../pipeline/ingest.js";
 import { ingestBatch } from "../pipeline/batch.js";
 import { reextractSession } from "../pipeline/reextract.js";
-import { analyzeSession, AnalyzeScopeSchema } from "../providers/analyze.js";
+import { analyzeSession, AnalyzeScopeSchema, applySessionLocale, explicitLocale } from "../providers/analyze.js";
 import { createProvider, PROVIDER_NAMES } from "../providers/factory.js";
 import { ExportAdapter } from "../listers/export.js";
 import { VINTED_LIST_MODES, VintedPlaywrightLister, loginInteractive, type ConfirmFn, type VintedListMode } from "../listers/vinted.js";
 import { runLister } from "../listers/run.js";
 import { startServer } from "../server/index.js";
-import { DEFAULT_MAX_PHOTOS_PER_ITEM, ExtractOptionsOverridesSchema, MAX_PHOTOS_PER_ITEM_LIMIT, normalizeDomain, type ExtractOptionsOverrides, type ProviderHints } from "../types/index.js";
+import {
+  DEFAULT_MAX_PHOTOS_PER_ITEM,
+  ExtractOptionsOverridesSchema,
+  LISTING_LANGUAGES,
+  MAX_PHOTOS_PER_ITEM_LIMIT,
+  VINTED_CONDITIONS,
+  normalizeCondition,
+  canonicalDomain,
+  normalizeDomain,
+  normalizeListingLanguage,
+  resolveLocale,
+  type ExtractOptionsOverrides,
+  type ProviderHints,
+  type PriceSuggestion,
+} from "../types/index.js";
 import { AppError, errorMessage } from "../util/errors.js";
 import { VERSION } from "../version.js";
 
@@ -38,6 +55,24 @@ const intIn = (name: string, min: number, max: number) => (value: string) => {
   return n;
 };
 const list = (value: string) => value.split(",").map((s) => s.trim()).filter(Boolean);
+/** Validated listing language (one of LISTING_LANGUAGES, case/region-insensitive). */
+const language = (value: string) => {
+  const lang = normalizeListingLanguage(value);
+  if (!lang) throw new InvalidArgumentError(`unsupported listing language "${value}" (choose one of: ${LISTING_LANGUAGES.join(", ")})`);
+  return lang;
+};
+const currency = (value: string) => {
+  if (!/^[A-Za-z]{3}$/.test(value.trim())) throw new InvalidArgumentError("currency must be an ISO 4217 code, e.g. EUR");
+  return value.trim().toUpperCase();
+};
+const domain = (value: string) => {
+  try {
+    return canonicalDomain(value);
+  } catch {
+    throw new InvalidArgumentError(`invalid domain "${value}"`);
+  }
+};
+const LANGUAGE_HELP = `listing language: ${LISTING_LANGUAGES.join(", ")} (default: the domain's language)`;
 
 const program = new Command()
   .name("video-2-vinted")
@@ -50,13 +85,29 @@ function store(): WorkspaceStore {
   return new WorkspaceStore(program.opts<{ dataDir?: string }>().dataDir);
 }
 
+/** Only what was passed explicitly (persisted on the session); env / domain defaults are applied when resolving. */
 function hintsFrom(opts: { language?: string; currency?: string; domain?: string }): ProviderHints {
   return {
     ...(opts.language ? { language: opts.language } : {}),
     ...(opts.currency ? { currency: opts.currency.toUpperCase() } : {}),
-    ...(opts.domain || process.env.VINTED_DOMAIN ? { domain: normalizeDomain(opts.domain ?? process.env.VINTED_DOMAIN) } : {}),
+    ...(opts.domain ? { domain: normalizeDomain(opts.domain) } : {}),
   };
 }
+
+async function persistLocale(s: WorkspaceStore, sessionId: string, hints: ProviderHints): Promise<void> {
+  const chosen = explicitLocale(hints);
+  if (Object.keys(chosen).length) await s.update(sessionId, (x) => void applySessionLocale(x, chosen));
+}
+
+const fmtMatch = (m: TaxonomyMatch) =>
+  m.status === "empty"
+    ? "—"
+    : m.status === "unmapped"
+      ? `⚠ unmapped (kept as typed: "${m.original}")`
+      : `${m.label}  [${m.key}, ${Math.round(m.confidence * 100)}% ${m.method}${m.needsReview ? ", check" : ""}]`;
+
+const fmtSuggestion = (p: PriceSuggestion) =>
+  `${p.min.toFixed(2)} – ${p.recommended.toFixed(2)} – ${p.max.toFixed(2)} ${p.currency}  (${p.source}${p.fallbackReason ? `, fallback: ${p.fallbackReason}` : ""})`;
 
 async function ask(question: string): Promise<string> {
   const rl = createInterface({ input: process.stdin, output: process.stdout });
@@ -118,16 +169,18 @@ addExtractOptions(
 )
   .option("-a, --analyze", "run the vision provider right after extraction")
   .addOption(providerOption())
-  .option("--language <code>", "listing language, e.g. en, lt, fr")
-  .option("--currency <code>", "price currency, e.g. EUR")
-  .option("--domain <url>", "Vinted domain (used for language/currency defaults)")
+  .option("--language <code>", LANGUAGE_HELP, language)
+  .option("--currency <code>", "price currency, e.g. EUR (default: the domain's currency)", currency)
+  .option("--domain <url>", "Vinted domain, e.g. vinted.de (sets language/currency defaults; stored on the session)", domain)
+  .option("--comps", "with --analyze: also store a price-comps suggestion per item (never changes the price)")
   .action(async (videos: string[], o, cmd: Command) => {
     const s = store();
     const options = extractOverrides(cmd);
     const provider = o.analyze ? createProvider(o.provider) : null;
     const analyze = async (sessionId: string) => {
+      await persistLocale(s, sessionId, hintsFrom(o));
       if (!provider) return;
-      const out = await analyzeSession(s, sessionId, provider, { hints: hintsFrom(o) }, (m) => console.log(`  ${m}`));
+      const out = await analyzeSession(s, sessionId, provider, { hints: hintsFrom(o), comps: !!o.comps }, (m) => console.log(`  ${m}`));
       console.log(`✔ Analyzed ${out.analyzed.length} item(s) with ${provider.name}:${provider.model}${out.failed.length ? `, ${out.failed.length} failed` : ""}`);
     };
     if (videos.length === 1 && o.batch === undefined) {
@@ -201,10 +254,11 @@ program
   .option("-m, --model <model>", "override the provider's model")
   .addOption(new Option("--scope <scope>", "which items").choices(AnalyzeScopeSchema.options).default("pending"))
   .option("--items <ids>", "comma-separated item ids", list)
-  .option("--language <code>", "listing language")
-  .option("--currency <code>", "price currency")
-  .option("--domain <url>", "Vinted domain")
+  .option("--language <code>", LANGUAGE_HELP, language)
+  .option("--currency <code>", "price currency (default: the session's / domain's currency)", currency)
+  .option("--domain <url>", "Vinted domain (stored on the session)", domain)
   .option("--concurrency <n>", "parallel requests (default 2)", num("concurrency"))
+  .option("--comps", "also store a price-comps suggestion per analyzed item (never changes the price)")
   .action(async (o) => {
     const s = store();
     const id = await s.resolveSessionId(o.session);
@@ -214,10 +268,17 @@ program
       s,
       id,
       provider,
-      { scope: o.scope, itemIds: o.items, hints: hintsFrom(o), ...(o.concurrency && { concurrency: o.concurrency }) },
+      { scope: o.scope, itemIds: o.items, hints: hintsFrom(o), comps: !!o.comps, ...(o.concurrency && { concurrency: o.concurrency }) },
       (m) => console.log(`  ${m}`),
     );
-    console.log(`✔ ${out.analyzed.length} analyzed, ${out.failed.length} failed, ${out.skipped.length} skipped`);
+    const loc = sessionLocale(out.session);
+    console.log(`✔ ${out.analyzed.length} analyzed, ${out.failed.length} failed, ${out.skipped.length} skipped  (language ${loc.language}, ${loc.currency}, ${loc.domain})`);
+    if (o.comps) {
+      for (const id of out.analyzed) {
+        const it = out.session.items.find((i) => i.id === id);
+        if (it?.priceComps) console.log(`  💡 #${it.index + 1} ${id}: ${fmtSuggestion(it.priceComps)}`);
+      }
+    }
     for (const f of out.failed) console.log(`  ✖ ${f.itemId}: ${f.error}`);
     if (out.failed.length) process.exitCode = 1;
   });
@@ -290,20 +351,21 @@ program
     const s = store();
     const id = await s.resolveSessionId(o.session);
     const mode = o.mode as VintedListMode;
-    const items = selectApprovedItems(await s.get(id), o.items);
+    const session = await s.get(id);
+    const items = selectApprovedItems(session, o.items);
     console.log(`${mode === "dry-run" ? "Planning" : "Listing"} ${items.length} approved item(s) from ${id} (${mode})…`);
-    const adapter = new VintedPlaywrightLister({ mode, domain: o.domain, profileDir: o.profileDir, executablePath: o.browser, confirm: terminalConfirm });
+    const adapter = new VintedPlaywrightLister({ mode, domain: o.domain ?? session.locale?.domain, profileDir: o.profileDir, executablePath: o.browser, confirm: terminalConfirm });
     const out = await runLister(s, id, adapter, { itemIds: o.items, log: (m) => console.log(m) });
     if (o.json) console.log(JSON.stringify(out.results, null, 2));
     else
       for (const r of out.results) {
         console.log(`${r.ok ? "✔" : "✖"} ${r.itemId} [${r.status}] ${r.message}`);
         if (mode === "dry-run" && r.plan) {
-          const p = r.plan as { url: string; fields: Record<string, unknown>; photos: Array<{ file: string; exists: boolean }> };
-          console.log(`    → ${p.url}`);
+          const p = r.plan as { url: string; language: string; fields: Record<string, unknown>; photos: Array<{ file: string; exists: boolean }> };
+          console.log(`    → ${p.url}  (labels: ${p.language})`);
           console.log(`    title: ${p.fields.title}`);
-          console.log(`    price: ${p.fields.price} ${p.fields.currency} · brand: ${p.fields.brand ?? "—"} · size: ${p.fields.size ?? "—"} · condition: ${p.fields.conditionLabel}`);
-          console.log(`    category: ${p.fields.category ?? "—"}`);
+          console.log(`    price: ${p.fields.price} ${p.fields.currency} · brand: ${p.fields.brandLabel ?? "—"} · size: ${p.fields.sizeLabel ?? "—"} · condition: ${p.fields.localizedConditionLabel ?? p.fields.conditionLabel}`);
+          console.log(`    category: ${p.fields.categoryLabel ?? "—"}${p.fields.categoryLabel !== p.fields.category && p.fields.category ? `  (AI: ${p.fields.category})` : ""}`);
           console.log(`    photos: ${p.photos.length} (${p.photos.filter((x) => !x.exists).length} missing)`);
         }
         for (const n of r.notes) console.log(`    · ${n}`);
@@ -327,6 +389,117 @@ program
     const ok = out.results.filter((r) => r.ok).length;
     console.log(`✔ Exported ${ok}/${out.results.length} item(s) to ${adapter.outDir}/${id}`);
     if (ok !== out.results.length) process.exitCode = 1;
+  });
+
+program
+  .command("locale")
+  .description("Show or set a session's listing domain / language / currency (used for AI drafts, taxonomy labels and listing)")
+  .option("-s, --session <id>", "session id (default: latest)")
+  .option("--domain <url>", "Vinted domain, e.g. vinted.fr", domain)
+  .option("--language <code>", LANGUAGE_HELP, language)
+  .option("--currency <code>", "price currency", currency)
+  .option("--clear", "forget the session's explicit choices (back to $VINTED_DOMAIN / domain defaults)")
+  .option("--json", "print JSON")
+  .action(async (o) => {
+    const s = store();
+    const id = await s.resolveSessionId(o.session);
+    const chosen = explicitLocale(hintsFrom(o));
+    let session = await s.get(id);
+    if (o.clear || Object.keys(chosen).length) {
+      session = await s.update(id, (x) => {
+        if (o.clear) delete x.locale;
+        applySessionLocale(x, chosen);
+      });
+    }
+    const loc = sessionLocale(session);
+    if (o.json) return console.log(JSON.stringify({ locale: session.locale ?? {}, resolved: loc }, null, 2));
+    const src = (k: "domain" | "language" | "currency") => (session.locale?.[k] ? "chosen" : "default");
+    console.log(`${id}: domain ${loc.domain} (${src("domain")}) · language ${loc.language} (${src("language")}) · currency ${loc.currency} (${src("currency")})`);
+    if (loc.taxonomyLanguage !== loc.language) console.log(`  taxonomy labels fall back to ${loc.taxonomyLanguage} (no built-in labels for "${loc.language}")`);
+  });
+
+program
+  .command("taxonomy")
+  .description("Show how items map onto the built-in Vinted taxonomy, map free text, or list the categories")
+  .option("-s, --session <id>", "session id (default: latest)")
+  .option("--category <text>", "map this category text instead of a session")
+  .option("--brand <text>", "map this brand text")
+  .option("--size <text>", "map this size text")
+  .option("--condition <text>", "map this condition text (any supported language)")
+  .option("--language <code>", "label language", language)
+  .option("--domain <url>", "Vinted domain (label language default)", domain)
+  .option("--list", "list the built-in categories in the label language")
+  .option("--json", "print JSON")
+  .action(async (o) => {
+    const freeForm = o.category !== undefined || o.brand !== undefined || o.size !== undefined || o.condition !== undefined;
+    if (o.list || freeForm) {
+      const loc = resolveLocale({ domain: o.domain, language: o.language });
+      if (o.list) {
+        const cat = taxonomyCatalog(loc.taxonomyLanguage);
+        if (o.json) return console.log(JSON.stringify(cat, null, 2));
+        for (const c of cat.categories) console.log(`${"  ".repeat(c.depth - 1)}${c.path[c.depth - 1]}  [${c.key}]`);
+        console.log(`\n${cat.note}`);
+        return;
+      }
+      const m = mapListingTaxonomy({ category: o.category ?? null, brand: o.brand ?? null, size: o.size ?? null, condition: normalizeCondition(o.condition) }, loc.taxonomyLanguage);
+      if (!o.condition) m.condition = { ...m.condition, status: "empty", original: null, key: null, label: null };
+      if (o.json) return console.log(JSON.stringify(m, null, 2));
+      for (const f of ["category", "brand", "size", "condition"] as const) console.log(`${f.padEnd(9)} ${fmtMatch(m[f])}`);
+      return;
+    }
+    const s = store();
+    const session = await s.get(await s.resolveSessionId(o.session));
+    const loc = sessionLocale(session, { domain: o.domain });
+    const lang = o.language ?? loc.taxonomyLanguage;
+    const rows = session.items.map((item) => ({ itemId: item.id, index: item.index, taxonomy: itemTaxonomy(item, lang) }));
+    if (o.json) return console.log(JSON.stringify({ language: lang, items: rows }, null, 2));
+    console.log(`${session.id} — taxonomy labels in ${lang} (best-effort built-in mapping, not official Vinted ids)`);
+    for (const r of rows) {
+      console.log(`  #${String(r.index + 1).padStart(2)} ${r.itemId}${r.taxonomy?.review.length ? `  ⚠ check: ${r.taxonomy.review.join(", ")}` : ""}`);
+      if (!r.taxonomy) {
+        console.log("      (no draft yet)");
+        continue;
+      }
+      for (const f of ["category", "brand", "size", "condition"] as const) console.log(`      ${f.padEnd(9)} ${fmtMatch(r.taxonomy[f])}`);
+    }
+  });
+
+program
+  .command("price")
+  .description("Suggest prices from comparable items (offline reference table; optional external provider via env)")
+  .option("-s, --session <id>", "session id (default: latest)")
+  .option("--items <ids>", "comma-separated item ids", list)
+  .option("--apply", "write suggestions into prices you haven't edited yourself (edited prices are never overwritten; approved items go back to pending)")
+  .option("--category <text>", "free-form: suggest for this category instead of a session")
+  .option("--brand <text>", "free-form: brand")
+  .addOption(new Option("--condition <condition>", "free-form: condition").choices([...VINTED_CONDITIONS]))
+  .option("--currency <code>", "free-form: currency", currency)
+  .option("--domain <url>", "free-form: Vinted domain (currency default)", domain)
+  .option("--json", "print JSON")
+  .action(async (o) => {
+    const provider = createPriceCompsProvider();
+    if (o.category !== undefined || o.brand !== undefined || o.condition !== undefined) {
+      const loc = resolveLocale({ domain: o.domain, currency: o.currency });
+      const req = priceCompsRequest({ category: o.category ?? null, brand: o.brand ?? null, size: null, condition: o.condition ?? "good", title: "", currency: loc.currency }, loc);
+      const sug = await provider.suggest(req);
+      if (o.json) return console.log(JSON.stringify(sug, null, 2));
+      console.log(`💡 ${fmtSuggestion(sug)}`);
+      console.log(`   ${sug.reasoning}`);
+      return;
+    }
+    const s = store();
+    const id = await s.resolveSessionId(o.session);
+    const out = await suggestSessionPrices(s, id, { itemIds: o.items, apply: !!o.apply, provider });
+    if (o.json) return console.log(JSON.stringify(out.suggestions, null, 2));
+    for (const r of out.suggestions) {
+      if (!r.suggestion) {
+        console.log(`  #${String(r.index + 1).padStart(2)} ${r.itemId}: ${r.note}`);
+        continue;
+      }
+      const cur = r.current ? `current ${r.current.recommended.toFixed(2)} ${r.current.currency}` : "no price";
+      console.log(`  #${String(r.index + 1).padStart(2)} ${r.itemId}: 💡 ${fmtSuggestion(r.suggestion)}  · ${cur}${r.applied ? "  ✔ applied" : r.note ? `  · ${r.note}` : ""}`);
+    }
+    if (!o.apply) console.log("Suggestions stored on the items (shown in the review UI). Prices unchanged; use --apply or the UI to apply.");
   });
 
 program

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { LISTING_LANGUAGES, normalizeListingLanguage } from "./locale.js";
 
 /** Vinted's item condition values (stable internal ids; UI labels are localized by Vinted). */
 export const VINTED_CONDITIONS = [
@@ -97,10 +98,44 @@ export const ListingEditsSchema = z
 export type ListingEdits = z.infer<typeof ListingEditsSchema>;
 
 /** Hints passed to vision providers. */
+/** An explicitly chosen listing language: one of LISTING_LANGUAGES (case/region-insensitive, canonicalized). */
+export const ListingLanguageSchema = z.string().transform((value, ctx) => {
+  const lang = normalizeListingLanguage(value);
+  if (!lang) {
+    ctx.addIssue({ code: "custom", message: `Unsupported listing language "${value}". Choose one of: ${LISTING_LANGUAGES.join(", ")}` });
+    return z.NEVER;
+  }
+  return lang;
+});
+
 export const ProviderHintsSchema = z.object({
-  language: z.string().min(2).max(10).optional(),
+  language: ListingLanguageSchema.optional(),
   currency: z.string().regex(/^[A-Z]{3}$/).optional(),
   domain: z.string().optional(),
   notes: z.string().max(1000).optional(),
 });
-export type ProviderHints = z.infer<typeof ProviderHintsSchema>;
+/**
+ * Hints as used internally. `language` is a plain string here: explicit input is validated by the schema, but a
+ * domain default outside LISTING_LANGUAGES (e.g. "nl" for vinted.nl) is still passed on to the provider.
+ */
+export type ProviderHints = Omit<z.infer<typeof ProviderHintsSchema>, "language"> & { language?: string };
+
+/** A price suggestion from a price-comps provider (offline reference table or an external service). Never auto-applied. */
+export const PriceSuggestionSchema = z.object({
+  min: z.number().nonnegative(),
+  recommended: z.number().nonnegative(),
+  max: z.number().nonnegative(),
+  currency: z.string().regex(/^[A-Z]{3}$/),
+  /** "offline" (bundled reference table) or "external:<name>". */
+  source: z.string().min(1).max(80),
+  reasoning: z.string().max(2000),
+  confidence: z.number().min(0).max(1),
+  /** Number of comparable listings behind the estimate (external providers only). */
+  comps: z.number().int().nonnegative().nullable().default(null),
+  /** Canonical taxonomy category key the estimate is based on (null = generic fallback). */
+  categoryKey: z.string().nullable().default(null),
+  /** Why the external provider wasn't used (offline fallback), if it was configured. */
+  fallbackReason: z.string().max(500).nullable().default(null),
+  at: z.string(),
+});
+export type PriceSuggestion = z.infer<typeof PriceSuggestionSchema>;

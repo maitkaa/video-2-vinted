@@ -1,5 +1,6 @@
 import { z } from "zod";
-import { ProviderHintsSchema, localeForDomain, type Item, type ProviderHints, type Session } from "../types/index.js";
+import { ProviderHintsSchema, canonicalDomain, mergeListing, resolveLocale, type Item, type ProviderHints, type Session, type SessionLocale } from "../types/index.js";
+import { createPriceCompsProvider, priceCompsRequest, type PriceCompsProvider } from "../pricing/index.js";
 import type { WorkspaceStore } from "../store/store.js";
 import { listingFrames, orderedFrames, photoCap } from "../store/operations.js";
 import { errorMessage } from "../util/errors.js";
@@ -16,6 +17,8 @@ export const AnalyzeRequestSchema = z.object({
   itemIds: z.array(z.string()).optional(),
   hints: ProviderHintsSchema.default({}),
   concurrency: z.number().int().min(1).max(8).default(2),
+  /** Also compute a price-comps suggestion for every analyzed item (stored as `priceComps`; the price is NOT changed). */
+  comps: z.boolean().default(false),
 });
 export type AnalyzeRequest = z.input<typeof AnalyzeRequestSchema>;
 
@@ -26,14 +29,36 @@ export interface AnalyzeOutcome {
   skipped: string[];
 }
 
-/** Fill language/currency defaults from the Vinted domain when not given explicitly. */
-export function resolveHints(hints: ProviderHints = {}): ProviderHints {
-  const locale = localeForDomain(hints.domain ?? process.env.VINTED_DOMAIN);
-  return {
-    ...hints,
-    language: hints.language ?? locale?.language ?? "en",
-    currency: hints.currency ?? locale?.currency ?? "EUR",
-  };
+/**
+ * Fill domain/language/currency: explicit hints → the session's stored locale → the domain's defaults
+ * ($VINTED_DOMAIN, else vinted.com).
+ */
+export function resolveHints(hints: ProviderHints = {}, sessionLocale?: SessionLocale, env: NodeJS.ProcessEnv = process.env): ProviderHints {
+  const locale = resolveLocale(hints, sessionLocale, env);
+  return { ...hints, domain: locale.domain, language: locale.language, currency: locale.currency };
+}
+
+/** The locale fields a request chose explicitly (persisted on the session so later views/exports use them). */
+export function explicitLocale(hints: ProviderHints = {}): SessionLocale {
+  const out: SessionLocale = {};
+  if (hints.domain) out.domain = canonicalDomain(hints.domain);
+  if (hints.language) out.language = hints.language;
+  if (hints.currency) out.currency = hints.currency.toUpperCase();
+  return out;
+}
+
+/** Merge explicit locale choices into a session (in place). Returns true if anything changed. */
+export function applySessionLocale(session: Session, locale: SessionLocale): boolean {
+  const next = { ...session.locale, ...locale };
+  if (Object.keys(next).length === 0) return false;
+  const changed = JSON.stringify(next) !== JSON.stringify(session.locale ?? {});
+  session.locale = next as Session["locale"];
+  return changed;
+}
+
+export interface AnalyzeOptions {
+  /** Price-comps helper used when `comps` is requested (default: from the environment, offline fallback). */
+  priceComps?: PriceCompsProvider;
 }
 
 function inScope(item: Item, scope: AnalyzeScope): boolean {
@@ -54,10 +79,14 @@ export async function analyzeSession(
   provider: VisionProvider,
   request: AnalyzeRequest = {},
   onProgress?: (msg: string) => void,
+  opts: AnalyzeOptions = {},
 ): Promise<AnalyzeOutcome> {
   const req = AnalyzeRequestSchema.parse(request);
-  const hints = resolveHints(req.hints);
   const session = await store.get(sessionId);
+  const chosen = explicitLocale(req.hints);
+  const hints = resolveHints(req.hints, session.locale);
+  const locale = resolveLocale(hints);
+  const comps = req.comps ? (opts.priceComps ?? createPriceCompsProvider()) : null;
   const wanted = req.itemIds?.length ? new Set(req.itemIds) : null;
   const targets = session.items.filter((i) => (wanted ? wanted.has(i.id) && i.status !== "listed" && i.status !== "exported" : inScope(i, req.scope)));
   const skipped = session.items.filter((i) => !targets.includes(i)).map((i) => i.id);
@@ -87,7 +116,18 @@ export async function analyzeSession(
           itemIndex: item.index,
         });
         analyzed.push(item.id);
+        let suggestion: Item["priceComps"] = undefined;
+        if (comps) {
+          // A price-comps failure never fails the analysis (the built-in helpers don't throw anyway).
+          try {
+            const listing = mergeListing(draft, item.edits, { currency: locale.currency });
+            suggestion = await comps.suggest(priceCompsRequest({ ...listing, currency: listing.proposedPrice.currency }, locale));
+          } catch (err) {
+            onProgress?.(`Item ${item.index + 1}: price comps failed: ${errorMessage(err)}`);
+          }
+        }
         update = (it) => {
+          if (suggestion) it.priceComps = suggestion;
           it.draft = draft;
           it.aiProvider = `${provider.name}:${provider.model}`;
           it.analyzedAt = nowIso();
@@ -111,6 +151,7 @@ export async function analyzeSession(
   });
 
   const final = await store.update(sessionId, (s) => {
+    applySessionLocale(s, chosen);
     s.logs.push({
       at: nowIso(),
       level: failed.length ? "warn" : "info",

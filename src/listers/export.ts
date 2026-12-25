@@ -1,7 +1,8 @@
 import { copyFile, mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { CONDITION_LABELS, type Item, type ListerResult } from "../types/index.js";
-import { assertApproved, effectiveListing, listingFrames, photoCap, selectedFrames } from "../store/operations.js";
+import { type Item, type ListerResult } from "../types/index.js";
+import { assertApproved, effectiveListing, listingFrames, photoCap, selectedFrames, sessionLocale } from "../store/operations.js";
+import { mapListingTaxonomy, type TaxonomyMatch } from "../taxonomy/map.js";
 import { errorMessage } from "../util/errors.js";
 import { nowIso, slugify } from "../util/misc.js";
 import type { ListContext, ListingAdapter } from "./types.js";
@@ -51,6 +52,15 @@ export class ExportAdapter implements ListingAdapter {
       photos.push(name);
     }
     const p = listing.proposedPrice;
+    const locale = sessionLocale(ctx.session);
+    const taxonomy = mapListingTaxonomy(listing, locale.taxonomyLanguage);
+    const tx = (m: TaxonomyMatch) =>
+      m.status === "empty"
+        ? "—"
+        : m.status === "unmapped"
+          ? `⚠ unmapped — kept as typed: "${m.original}"`
+          : `${m.label} \`${m.key}\` (${Math.round(m.confidence * 100)}%, ${m.method}${m.needsReview ? ", check" : ""})`;
+    const comps = item.priceComps;
     const md = [
       `# ${listing.title}`,
       "",
@@ -68,12 +78,27 @@ export class ExportAdapter implements ListingAdapter {
       `- **Brand:** ${listing.brand ?? "—"}`,
       `- **Category:** ${listing.category ?? "—"}`,
       `- **Size:** ${listing.size ?? "—"}`,
-      `- **Condition:** ${CONDITION_LABELS[listing.condition]}`,
+      `- **Condition:** ${taxonomy.condition.label}`,
       `- **Colours:** ${listing.colors.join(", ") || "—"}`,
       `- **Materials:** ${listing.materials.join(", ") || "—"}`,
       `- **Flaws:** ${listing.flaws.join("; ") || "none noted"}`,
       "",
       `_Price reasoning:_ ${listing.priceReasoning || "—"}`,
+      "",
+      ...(comps
+        ? [
+            `_Price comps (${comps.source}, suggestion only):_ ${comps.min.toFixed(2)}–${comps.recommended.toFixed(2)}–${comps.max.toFixed(2)} ${comps.currency}. ${comps.reasoning}`,
+            "",
+          ]
+        : []),
+      `## Vinted taxonomy (${taxonomy.language}, best-effort built-in mapping)`,
+      "",
+      `- **Category:** ${tx(taxonomy.category)}`,
+      `- **Brand:** ${tx(taxonomy.brand)}`,
+      `- **Size:** ${tx(taxonomy.size)}`,
+      `- **Condition:** ${tx(taxonomy.condition)}`,
+      "",
+      "_Keys are internal slugs, not official Vinted catalog ids. Pick the exact entries in Vinted's own pickers._",
       "",
       "## Photos",
       "",
@@ -88,6 +113,9 @@ export class ExportAdapter implements ListingAdapter {
       source: { video: ctx.session.video.originalName, startSec: item.startSec, endSec: item.endSec },
       aiProvider: item.aiProvider,
       listing,
+      locale: { domain: locale.domain, language: locale.language, currency: locale.currency },
+      taxonomy,
+      priceComps: comps ?? null,
       photos: frames.map((f, i) => ({ file: photos[i], timestampSec: f.timestampSec, sharpness: f.sharpness })),
     };
     await writeFile(path.join(dir, "listing.md"), md, "utf8");
