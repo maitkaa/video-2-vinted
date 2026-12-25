@@ -1,0 +1,202 @@
+# video-2-vinted
+
+**Film your stuff once. Review. Approve. List.**
+
+`video-2-vinted` turns **one continuous video** of you placing items on a table one by one into **ready-to-review Vinted listing drafts**: it splits the video into items, picks the sharpest photos of each, asks a vision model *you* choose (bring your own key, or run locally) to draft title/description/brand/size/condition/price, and gives you a local web UI to fix and **approve** everything. Only approved items can be exported or listed, and listing on Vinted is **human-in-the-loop**: the tool fills in the form and *you* click Upload.
+
+- 🎬 **Video → items** with `ffmpeg`/`ffprobe`: deterministic motion segmentation + real sharpness ranking (Laplacian variance)
+- 🔑 **BYOK AI vision**: OpenAI, Anthropic, Gemini, Ollama (local), or an offline Mock, all returning a Zod-validated draft
+- 🧑‍⚖️ **Local review UI** (React): keep/drop & reorder photos, split/merge items, edit every field, approve/reject
+- 🛡️ **Hard approval gate** in the API *and* in every lister: nothing unapproved is ever exported or listed
+- 🛍️ **Assisted Vinted listing** via Playwright with your own logged-in browser profile, or **export** folders for manual upload
+- 💾 Everything stays on your machine in a plain JSON workspace
+
+> Not affiliated with or endorsed by Vinted. Read the [Terms of Service & safety](#vinted-terms-of-service--safety) section before using the browser lister.
+
+---
+
+## Workflow
+
+```
+ ┌────────────┐   ingest    ┌──────────────────────┐  analyze   ┌──────────────────┐
+ │ one video  │ ──────────▶ │ items + sharpest     │ ─────────▶ │ AI listing draft │
+ │ (phone)    │  ffmpeg     │ frames per item      │  BYOK AI   │ per item (Zod)   │
+ └────────────┘             └──────────────────────┘            └────────┬─────────┘
+                                                                          │ review (web UI)
+                                                                          ▼
+           ┌───────────────────────────┐   approved only   ┌──────────────────────────┐
+           │ export/  01.jpg 02.jpg …  │ ◀──────────────── │ edit · split · merge ·   │
+           │ listing.md  listing.json  │                   │ reorder · ✓ approve      │
+           └───────────────────────────┘                   └────────────┬─────────────┘
+                                                                        │ approved only
+                                                                        ▼
+                                                    ┌──────────────────────────────────┐
+                                                    │ Vinted (assisted): form filled,  │
+                                                    │ YOU review + click Upload        │
+                                                    └──────────────────────────────────┘
+```
+
+**Filming tips:** fixed phone (tripod/stack of books), good light, plain table. Put an item down, take your hands away, hold still **~2 seconds**, then swap to the next item. Flip or rotate an item between holds if you want more angles (each hold becomes an item; merge them in the UI).
+
+## Quickstart
+
+Requirements: **Node ≥ 20.12**, **pnpm**, **ffmpeg + ffprobe** on your `PATH`, and (for the Vinted lister) Google Chrome or Chromium.
+
+```bash
+pnpm install
+cp .env.example .env          # optional: add an API key for the provider you want
+
+# 1. Extract items from your video (+ draft listings with the offline mock provider)
+pnpm cli ingest ~/Videos/haul.mp4 --analyze --provider mock --domain https://www.vinted.lt
+
+# 2. Review & approve in the browser
+pnpm build && pnpm cli review   # → http://127.0.0.1:5174
+
+# 3a. Export approved items as folders (photos + copy-paste text)
+pnpm cli export
+
+# 3b. …or list them on Vinted with you in the loop
+pnpm cli login --domain https://www.vinted.lt     # once: log in manually in the real browser window
+pnpm cli list --mode dry-run                      # see exactly what would be filled
+pnpm cli list --mode assisted                     # fills each form; you check it and click Upload
+```
+
+After `pnpm build`, the CLI is also available as `node dist/cli/index.js` (or `video-2-vinted` once installed / linked with `pnpm link --global`).
+
+## CLI reference
+
+Global option: `--data-dir <dir>` (default `$VIDEO_2_VINTED_DATA_DIR` or `./.video-2-vinted`). Commands that take `--session` default to the most recent session.
+
+| Command | What it does | Key options |
+|---|---|---|
+| `ingest <video>` | Probe, segment and extract the sharpest frames into a new session | `--name`, `--min-stable-sec 1.5`, `--motion-threshold 0.06`, `--max-frames 4`, `--sample-fps 4`, `--no-merge-similar`, `--analyze`, `--provider`, `--language`, `--currency`, `--domain` |
+| `analyze` | Draft listings with a vision provider | `--session`, `--provider`, `--model`, `--scope unanalyzed\|pending\|all` (default `pending`), `--items id1,id2`, `--language`, `--currency`, `--domain`, `--concurrency` |
+| `review` | Start the local API + review UI | `--port 5174`, `--host 127.0.0.1`, `--no-open` |
+| `login` | Open a visible browser on the Vinted domain to log in once (Google/Apple/2FA fine) | `--domain`, `--profile-dir`, `--browser` |
+| `list` | List **approved** items on Vinted | `--session`, `--mode assisted\|draft\|dry-run` (default `assisted`), `--domain`, `--items`, `--profile-dir`, `--browser`, `--json` |
+| `export` | Export **approved** items to `exports/<sessionId>/<NN>-<slug>/` | `--session`, `--out ./exports`, `--items`, `--keep-status` |
+| `status` | List sessions, or the items of one session | `--session`, `--json` |
+
+### Listing modes
+
+| Mode | Browser | What happens |
+|---|---|---|
+| `dry-run` | none | Validates approved items, checks every photo file exists, prints the structured plan for `<domain>/items/new` |
+| `assisted` *(default)* | visible | Uploads photos, fills title/description/price, best-effort category/brand/size/condition, then **pauses**. You fix anything flagged, solve any CAPTCHA, click **Upload** yourself, and confirm in the terminal (`Enter` = uploaded, `s` = skip, `q` = stop). Confirmed items become `listed`. |
+| `draft` | visible | Fills the form and clicks **Save draft** if it exists. Never publishes. |
+
+From the web UI, assisted/draft runs as a background job: an item counts as submitted when the tab leaves `/items/new`, and as skipped if you close the tab.
+
+## BYOK providers & environment variables
+
+Keys are read from the environment (or `./.env`, which the CLI loads automatically). They are sent only to the provider you pick and are never logged or stored in the workspace.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `VIDEO_2_VINTED_PROVIDER` | `mock` | Default provider: `mock`, `openai`, `anthropic`, `gemini`, `ollama` |
+| `OPENAI_API_KEY` | – | OpenAI key |
+| `OPENAI_MODEL` | `gpt-4o-mini` | OpenAI model |
+| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Any OpenAI-compatible endpoint |
+| `ANTHROPIC_API_KEY` | – | Anthropic key |
+| `ANTHROPIC_MODEL` | `claude-3-5-sonnet-latest` | Anthropic model |
+| `GEMINI_API_KEY` | – | Google Gemini key (sent as a header, never in the URL) |
+| `GEMINI_MODEL` | `gemini-2.0-flash` | Gemini model |
+| `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Local Ollama server (images never leave your machine) |
+| `OLLAMA_MODEL` | `llama3.2-vision` | Ollama vision model |
+| `VINTED_DOMAIN` | `https://www.vinted.com` | Vinted country site; also sets default language/currency (e.g. `vinted.lt` → `lt`/`EUR`, `vinted.pl` → `pl`/`PLN`) |
+| `VINTED_PROFILE_DIR` | `~/.config/video-2-vinted/browser-profile` | Persistent browser profile (your Vinted login lives here) |
+| `BROWSER_EXECUTABLE_PATH` | auto-detect | Chrome/Chromium path (auto-detects common Linux/macOS/Windows locations) |
+| `VIDEO_2_VINTED_DATA_DIR` | `./.video-2-vinted` | Workspace directory |
+| `VIDEO_2_VINTED_EXPORT_DIR` | `./exports` | Export root |
+| `FFMPEG_PATH` / `FFPROBE_PATH` | `ffmpeg` / `ffprobe` | Custom binaries |
+
+Model ids go stale as providers retire models. If a provider answers 404 / "model not found", set the matching `*_MODEL` variable to a current model.
+
+Every provider's output is normalized and validated in code, not just asked for in the prompt:
+
+- `title` trimmed to a single line, max **100** chars (never empty); `description` max **2000** chars
+- `condition` ∈ `new_with_tags | new_without_tags | very_good | good | satisfactory` (synonyms like "like new" are mapped)
+- `proposedPrice` `{ min, recommended, max, currency }`: non-negative, rounded to cents, and **auto-ordered** so `min ≤ recommended ≤ max`
+- `confidence` clamped to 0..1; `colors` / `materials` / `flaws` deduplicated string lists
+
+## How extraction works
+
+1. **Probe:** `ffprobe` reads duration, fps, resolution and rotation.
+2. **Motion:** `ffmpeg` decodes the video at `sampleFps` (default 4) into tiny 96-px grayscale frames, streamed straight into memory. TypeScript computes the **normalized mean absolute difference** between consecutive frames. It's deterministic and doesn't depend on ffmpeg's scene-detection filters.
+3. **Segmentation:** an item is a run where motion stays below `motionThreshold` (default **0.06**) for at least `minStableSec` (default **1.5 s**). Runs are also split if they slowly drift more than `driftThreshold` (0.12) from their first frame. Neighbouring runs that look identical (a hand briefly passing over the same item) are merged.
+4. **Sharpness:** for every item, `candidatesPerItem` (12) frames are extracted as JPGs, and each is scored with the **variance of the Laplacian** on an ffmpeg-decoded grayscale copy. Out-of-focus and motion-blurred frames score low. The `maxFrames` (default 4) sharpest frames are kept, spread out in time, sharpest first (best cover photo). The rest are deleted.
+
+Typical values: a still scene scores ~0.000–0.02 motion, and a hand swapping items ~0.15–0.3. If items are missed, lower `--min-stable-sec` or raise `--motion-threshold`. If one item is split in two, use **Merge with next** in the UI (or raise `--min-stable-sec`).
+
+## Review UI & REST API
+
+`pnpm cli review` serves the built UI and a local REST API on `127.0.0.1:5174`. For UI development, `pnpm dev` runs the API (watch mode) on `:5174` and the Vite dev server on `:5173`, which proxies `/api`.
+
+| Method & path | Purpose |
+|---|---|
+| `GET /api/health` | Version, configured providers, detected browser |
+| `GET /api/sessions` · `GET /api/sessions/:id` | Session summaries · full session (items include the effective `listing` and `approvalProblems`) |
+| `POST /api/sessions/ingest` | `multipart/form-data` (`video` file **or** `path`, plus `options`/`hints` JSON, `analyze`, `provider`, `name`) or JSON `{ path, options, analyze, provider, hints }` |
+| `POST /api/sessions/:id/analyze` | `{ provider?, model?, scope?, itemIds?, hints? }` |
+| `PATCH /api/sessions/:id/items/:itemId` | `{ fields?, status?: pending\|approved\|rejected, frames?: [{id, selected}], frameOrder?: [ids], moveFrame?: {id, delta} }` |
+| `POST /api/sessions/:id/items/:itemId/split` | `{ atFrameIndex }` or `{ atSec }`; the frames from that point on become a new item |
+| `POST /api/sessions/:id/items/merge` | `{ itemIds: [a, b] }` (adjacent items only) |
+| `POST /api/sessions/:id/export` | Export approved items (`{ itemIds?, keepStatus? }`); **400** if none are approved or any requested item isn't |
+| `POST /api/sessions/:id/list` | `{ mode: dry-run\|assisted\|draft, domain?, itemIds? }`; same gate. Dry-run returns the plan, browser modes return `202 { job }` |
+| `GET /api/jobs/:jobId` | Poll a browser listing job |
+| `GET /api/sessions/:id/frames/:filename` | Extracted frame JPGs |
+
+Review rules: approving requires a title, a description, a price > 0 and at least one selected photo. Editing an approved item sends it back to `pending`. Listed/exported items are locked until you set them back to pending.
+
+## Architecture
+
+```
+src/
+  types/      Zod schemas + types (session, item, frame, listing draft, lister results) and normalization
+  store/      JSON workspace store (atomic temp-file + rename writes, per-session locking) + review operations
+  pipeline/   ffprobe/ffmpeg runner, motion segmentation, Laplacian sharpness, ingest
+  providers/  VisionProvider interface, fetch-based OpenAI/Anthropic/Gemini/Ollama adapters, Mock, analyze
+  listers/    ListingAdapter interface, Export adapter, Playwright Vinted lister, runner (gate + status updates)
+  server/     Hono REST API + static UI serving (@hono/node-server)
+  cli/        commander CLI
+web/          React + Vite review UI
+tests/        Vitest: real ffmpeg pipeline, providers, REST API, listers (incl. headless-Chrome form fill)
+```
+
+Workspace layout (`.video-2-vinted/`, gitignored):
+
+```
+sessions/<sessionId>/session.json     # items, frames, AI drafts, user edits, statuses, lister results, logs
+sessions/<sessionId>/frames/*.jpg     # kept frames
+sessions/<sessionId>/source.mp4       # only for uploaded videos (local-path ingests are referenced in place)
+```
+
+**Adding a marketplace or the official Vinted Pro API:** implement `ListingAdapter` (`name`, `mode`, `listItems(ctx, items)`), call `assertApproved(items)` first, and run it through `runLister()`. You get the gate, result logging and status transitions for free.
+
+## Vinted Terms of Service & safety
+
+Please read this honestly:
+
+- **Vinted's Terms of Service restrict automated access, bots and scraping.** Fully automated mass-posting can get your account limited or banned, and it hurts the marketplace. This project deliberately does **not** do that.
+- **Human-in-the-loop by design.** The default `assisted` mode only does what you'd do by hand: it opens *your own* logged-in browser, attaches the photos you approved and types the text you approved. **You** review every form, solve any CAPTCHA, and click Upload. It never auto-publishes, never bypasses CAPTCHAs or bot detection, and handles one item at a time at human pace.
+- **Two gates.** Items must be explicitly `approved` in the review UI. The API *and* each lister refuse anything else, so nothing you haven't reviewed can be posted.
+- **Your login stays yours.** You log in manually in a real browser window. Cookies live only in your local browser profile (`~/.config/video-2-vinted/browser-profile`). The tool never sees or stores your password.
+- **Accuracy is your responsibility.** AI drafts can be wrong about brands, sizes, materials or flaws. Check every listing. Misdescribed items lead to disputes.
+- **Vinted's markup changes.** Form selectors are best-effort, and anything that can't be filled is flagged so you can do it by hand. If you prefer zero browser automation, use `export` and upload manually.
+
+If you're unsure whether your use complies with Vinted's terms in your country, use `export` mode.
+
+## Development
+
+```bash
+pnpm typecheck   # backend + tests + web
+pnpm test        # Vitest (needs ffmpeg; the browser test runs if Chrome/Chromium is found)
+pnpm build       # dist/ (CLI + server) and dist/web/ (UI)
+pnpm dev         # API on :5174 (watch) + Vite on :5173
+```
+
+The pipeline tests generate a synthetic video with ffmpeg on the fly: three textured "items" held still, with a short defocused stretch and fast-moving "hand" transitions. The tests assert that exactly 3 items are found and that blurred frames are never kept.
+
+## License
+
+[MIT](LICENSE) © 2026 Mait Kaasik
