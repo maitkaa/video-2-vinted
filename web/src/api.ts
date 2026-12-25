@@ -1,0 +1,89 @@
+import type { Item, ListerResult, ListingDraft, ListingEdits, Session, SessionSummary } from "../../src/types/index.js";
+
+export type { ListerResult, ListingDraft, ListingEdits, SessionSummary };
+import type { Condition } from "../../src/types/index.js";
+export type { Condition, Frame, ReviewStatus } from "../../src/types/index.js";
+
+// Runtime constants mirrored from src/types (type-checked against them) so zod stays out of the UI bundle.
+export const CONDITION_LABELS = {
+  new_with_tags: "New with tags",
+  new_without_tags: "New without tags",
+  very_good: "Very good",
+  good: "Good",
+  satisfactory: "Satisfactory",
+} as const satisfies Record<Condition, string>;
+export const VINTED_CONDITIONS = Object.keys(CONDITION_LABELS) as Condition[];
+export const VINTED_LIMITS = { titleMaxLength: 100, descriptionMaxLength: 2000 } as const;
+
+export type ApiItem = Item & { listing: ListingDraft | null; listingError: string | null; approvalProblems: string[] };
+export type ApiSession = Omit<Session, "items"> & { items: ApiItem[] };
+
+export interface Health {
+  ok: boolean;
+  version: string;
+  dataDir: string;
+  defaultProvider: string;
+  providers: Array<{ name: string; configured: boolean }>;
+  vintedDomain: string;
+  browser: string | null;
+  ui: boolean;
+}
+
+export interface ListJob {
+  id: string;
+  sessionId: string;
+  mode: string;
+  status: "running" | "done" | "failed";
+  log: string[];
+  results: ListerResult[];
+  error: string | null;
+}
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code?: string,
+  ) {
+    super(message);
+  }
+}
+
+async function request<T>(method: string, url: string, body?: unknown): Promise<T> {
+  const init: RequestInit = { method };
+  if (body instanceof FormData) init.body = body;
+  else if (body !== undefined) {
+    init.body = JSON.stringify(body);
+    init.headers = { "content-type": "application/json" };
+  }
+  const res = await fetch(url, init);
+  const data = (await res.json().catch(() => ({}))) as { error?: { message?: string; code?: string } };
+  if (!res.ok) throw new ApiError(data.error?.message ?? `HTTP ${res.status}`, res.status, data.error?.code);
+  return data as T;
+}
+
+const s = (id: string) => `/api/sessions/${encodeURIComponent(id)}`;
+
+export const api = {
+  health: () => request<Health>("GET", "/api/health"),
+  sessions: () => request<{ sessions: SessionSummary[] }>("GET", "/api/sessions"),
+  session: (id: string) => request<{ session: ApiSession }>("GET", s(id)),
+  ingest: (body: FormData | Record<string, unknown>) =>
+    request<{ session: ApiSession; analysis: { analyzed: number; failed: Array<{ itemId: string; error: string }> } | null }>(
+      "POST",
+      "/api/sessions/ingest",
+      body,
+    ),
+  analyze: (id: string, body: Record<string, unknown>) =>
+    request<{ session: ApiSession; provider: string; analyzed: string[]; failed: Array<{ itemId: string; error: string }> }>("POST", `${s(id)}/analyze`, body),
+  patchItem: (id: string, itemId: string, body: Record<string, unknown>) =>
+    request<{ session: ApiSession }>("PATCH", `${s(id)}/items/${encodeURIComponent(itemId)}`, body),
+  split: (id: string, itemId: string, body: { atSec?: number; atFrameIndex?: number }) =>
+    request<{ session: ApiSession; itemIds: string[] }>("POST", `${s(id)}/items/${encodeURIComponent(itemId)}/split`, body),
+  merge: (id: string, itemIds: [string, string]) => request<{ session: ApiSession }>("POST", `${s(id)}/items/merge`, { itemIds }),
+  exportApproved: (id: string) => request<{ session: ApiSession; results: ListerResult[]; outDir: string }>("POST", `${s(id)}/export`, {}),
+  list: (id: string, body: { mode: string; domain?: string }) =>
+    request<{ session?: ApiSession; results?: ListerResult[]; job?: ListJob }>("POST", `${s(id)}/list`, body),
+  job: (jobId: string) => request<{ job: ListJob }>("GET", `/api/jobs/${encodeURIComponent(jobId)}`),
+  frameUrl: (id: string, filename: string) => `${s(id)}/frames/${encodeURIComponent(filename)}`,
+};
