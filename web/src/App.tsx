@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { api, type ApiSession, type Health, type ListJob, type ListerResult, type ReviewStatus, type SessionSummary } from "./api";
+import { api, type ApiSession, type BatchView, type Health, type ListJob, type ListerResult, type ReviewStatus, type SessionSummary } from "./api";
 import { IngestForm } from "./IngestForm";
 import { ItemCard } from "./ItemCard";
+import { ReextractPanel } from "./ReextractPanel";
 
 type Filter = "all" | "pending" | "approved" | "rejected" | "done";
 type Feedback = { kind: "info" | "ok" | "error"; title: string; lines?: string[]; results?: ListerResult[] } | null;
@@ -27,6 +28,8 @@ export function App() {
   const [listMode, setListMode] = useState<"dry-run" | "assisted" | "draft">("dry-run");
   const [domain, setDomain] = useState("");
   const [job, setJob] = useState<ListJob | null>(null);
+  const [batchView, setBatchView] = useState<BatchView | null>(null);
+  const [showReextract, setShowReextract] = useState(false);
 
   const refreshSessions = useCallback(async () => {
     const { sessions } = await api.sessions();
@@ -77,6 +80,22 @@ export function App() {
     return () => clearInterval(t);
   }, [job, sessionId, refreshSessions]);
 
+  // Poll a running multi-video batch (per-video progress + errors).
+  useEffect(() => {
+    if (!batchView || batchView.batch.status !== "running") return;
+    const t = setInterval(async () => {
+      try {
+        const next = await api.batch(batchView.batch.id);
+        setBatchView(next);
+        void refreshSessions();
+        if (next.batch.status !== "running" && next.sessions[0]) setSessionId((cur) => cur ?? next.sessions[0]!.id);
+      } catch (err) {
+        setFeedback({ kind: "error", title: (err as Error).message });
+      }
+    }, 1500);
+    return () => clearInterval(t);
+  }, [batchView, refreshSessions]);
+
   const onSession = useCallback(
     (s: ApiSession) => {
       setSession(s);
@@ -120,6 +139,7 @@ export function App() {
             {sessions.map((s) => (
               <option key={s.id} value={s.id}>
                 {s.name} · {s.itemCount} items · {new Date(s.createdAt).toLocaleString()}
+                {s.batchId ? ` · batch …${s.batchId.slice(-4)}` : ""}
               </option>
             ))}
           </select>
@@ -139,8 +159,44 @@ export function App() {
             void refreshSessions();
             setFeedback({ kind: "ok", title: msg });
           }}
+          onBatch={(view) => {
+            setShowIngest(false);
+            setBatchView(view);
+            void refreshSessions();
+          }}
           onError={(msg) => setFeedback({ kind: "error", title: msg })}
         />
+      )}
+
+      {batchView && (
+        <section className={`feedback batch ${batchView.batch.status === "running" ? "info" : batchView.batch.entries.some((e) => e.status === "failed") ? "error" : "ok"}`}>
+          <div className="feedback-head">
+            <strong>
+              {batchView.batch.name}: {batchView.batch.entries.filter((e) => e.status === "done").length}/{batchView.batch.entries.length} videos done
+              {batchView.batch.status === "running" ? " (processing…)" : ""}
+            </strong>
+            <button className="btn ghost small" onClick={() => setBatchView(null)} aria-label="Dismiss">
+              ✕
+            </button>
+          </div>
+          <ul className="results">
+            {batchView.batch.entries.map((e) => (
+              <li key={e.sessionId} className={e.status === "failed" ? "bad" : e.status === "done" ? "ok" : ""}>
+                <span className={`badge be-${e.status}`}>{e.status}</span> {e.originalName}
+                {e.status === "done" && (
+                  <>
+                    {" "}
+                    · {e.itemCount} item(s){" "}
+                    <button className="btn ghost small" onClick={() => setSessionId(e.sessionId)}>
+                      Open
+                    </button>
+                  </>
+                )}
+                {e.error && <code className="path">{e.error}</code>}
+              </li>
+            ))}
+          </ul>
+        </section>
       )}
 
       {feedback && (
@@ -219,6 +275,9 @@ export function App() {
                   {busy === "analyze" ? "Analyzing…" : "✨ Analyze pending"}
                 </button>
               </div>
+              <button className="btn" disabled={!!busy} onClick={() => setShowReextract((v) => !v)} title="Re-run extraction with different options">
+                ⟳ Re-extract…
+              </button>
               <button
                 className="btn primary"
                 disabled={!!busy || counts.approved === 0}
@@ -261,6 +320,23 @@ export function App() {
               </div>
             </div>
           </section>
+
+          {showReextract && (
+            <ReextractPanel
+              key={session.id}
+              session={session}
+              onClose={() => setShowReextract(false)}
+              onError={(msg) => setFeedback({ kind: "error", title: msg })}
+              onDone={(r) => {
+                setShowReextract(false);
+                onSession(r.session);
+                setFeedback({
+                  kind: "ok",
+                  title: `Re-extracted: ${r.updated.length} updated, ${r.added.length} added, ${r.removed.length} removed, ${r.frozen.length} approved/listed item(s) kept as-is`,
+                });
+              }}
+            />
+          )}
 
           <nav className="filters">
             {FILTERS.map((f) => (

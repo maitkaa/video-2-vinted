@@ -1,5 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
-import { CONDITION_LABELS, VINTED_CONDITIONS, VINTED_LIMITS, api, type ApiItem, type ApiSession, type Condition } from "./api";
+import { CONDITION_LABELS, VINTED_CONDITIONS, VINTED_LIMITS, api, type ApiItem, type ApiSession, type Condition, type Frame } from "./api";
+
+function processingTitle(f: Frame): string {
+  const notes = f.processing?.notes ?? [];
+  if (f.role === "label") return "Zoomed label/tag crop: sent to the AI to read brand, size and materials. Not a listing photo unless you keep it.";
+  return notes.length ? notes.join("\n") : "No processing recorded";
+}
 
 interface Props {
   sessionId: string;
@@ -85,6 +91,7 @@ export function ItemCard({ sessionId, item, next, onSession, onError }: Props) {
   const frames = useMemo(() => [...item.frames].sort((a, b) => a.order - b.order), [item.frames]);
   const byTime = useMemo(() => [...item.frames].sort((a, b) => a.timestampSec - b.timestampSec), [item.frames]);
   const maxSharp = Math.max(1, ...item.frames.map((f) => f.sharpness));
+  const labelInfo = item.listing?.labelInfo ?? item.draft?.labelInfo ?? null;
   const locked = item.status === "listed" || item.status === "exported";
 
   const set = <K extends keyof FormState>(key: K, value: FormState[K]) => {
@@ -130,6 +137,17 @@ export function ItemCard({ sessionId, item, next, onSession, onError }: Props) {
         <div className="card-tools">
           <button
             className="btn ghost small"
+            disabled={busy || locked}
+            onClick={() => {
+              if (item.status === "approved" && !confirm("Re-extracting replaces this item's photos and sends it back to pending. Continue?")) return;
+              void call(() => api.reextract(sessionId, { itemIds: [item.id] }));
+            }}
+            title="Re-pick and re-process this item's photos (crop / straighten / normalize / label crops) using the session's options. Draft and edits are kept."
+          >
+            ⟳ Re-extract photos
+          </button>
+          <button
+            className="btn ghost small"
             disabled={busy || !next || locked || next.status === "listed" || next.status === "exported"}
             onClick={() => next && call(() => api.merge(sessionId, [item.id, next.id]))}
             title="Merge this item with the next one (same physical item detected twice)"
@@ -142,13 +160,31 @@ export function ItemCard({ sessionId, item, next, onSession, onError }: Props) {
       {item.error && <p className="error-line">⚠ {item.error}</p>}
       {item.listingError && <p className="error-line">⚠ {item.listingError}</p>}
 
+      {labelInfo && (
+        <p className="label-info" title="Read from zoomed label/tag crops">
+          🏷 <strong>Label:</strong> {[labelInfo.brand, labelInfo.size && `size ${labelInfo.size}`, labelInfo.materials.join(", ") || null, labelInfo.barcode && `barcode ${labelInfo.barcode}`].filter(Boolean).join(" · ")}
+          {labelInfo.text && <span className="muted"> · “{labelInfo.text}”</span>}
+        </p>
+      )}
+
       <div className="card-body">
         <div className="photos">
           {frames.map((f, i) => {
             const timeIndex = byTime.indexOf(f);
             return (
-              <figure key={f.id} className={f.selected ? "photo" : "photo dropped"}>
-                <img src={api.frameUrl(sessionId, f.filename)} alt={`Frame at ${f.timestampSec}s`} loading="lazy" />
+              <figure key={f.id} className={`photo${f.role === "label" ? " label" : f.selected ? "" : " dropped"}`}>
+                <img src={api.frameUrl(sessionId, f.filename)} alt={`${f.role === "label" ? "Label crop" : "Frame"} at ${f.timestampSec}s`} loading="lazy" title={processingTitle(f)} />
+                {f.role === "label" && <span className="role">🏷 label</span>}
+                {f.role === "photo" && f.processedFilename && (
+                  <button
+                    className={`variant ${f.filename === f.processedFilename ? "on" : ""}`}
+                    disabled={busy || locked}
+                    title={`${f.filename === f.processedFilename ? "Showing the auto-processed photo; click to use the original" : "Showing the original; click to use the auto-processed photo"}\n\n${processingTitle(f)}`}
+                    onClick={() => patch({ frameVariants: [{ id: f.id, variant: f.filename === f.processedFilename ? "original" : "processed" }] }, true)}
+                  >
+                    {f.filename === f.processedFilename ? "✨ processed" : "◻ original"}
+                  </button>
+                )}
                 <span className="sharp" title="Sharpness (Laplacian variance)" style={{ ["--q" as string]: f.sharpness / maxSharp }}>
                   ◆ {Math.round(f.sharpness)}
                 </span>
@@ -161,9 +197,17 @@ export function ItemCard({ sessionId, item, next, onSession, onError }: Props) {
                     className={`icon toggle ${f.selected ? "on" : ""}`}
                     disabled={busy || locked}
                     onClick={() => patch({ frames: [{ id: f.id, selected: !f.selected }] }, true)}
-                    title={f.selected ? "Drop this photo" : "Keep this photo"}
+                    title={
+                      f.role === "label"
+                        ? f.selected
+                          ? "Don't upload this label crop as a listing photo (it's still sent to the AI)"
+                          : "Also upload this label crop as a listing photo"
+                        : f.selected
+                          ? "Drop this photo"
+                          : "Keep this photo"
+                    }
                   >
-                    {f.selected ? "✓ keep" : "✗ drop"}
+                    {f.role === "label" ? (f.selected ? "✓ photo" : "+ photo") : f.selected ? "✓ keep" : "✗ drop"}
                   </button>
                   <button className="icon" disabled={busy || locked || i === frames.length - 1} onClick={() => patch({ moveFrame: { id: f.id, delta: 1 } }, true)} title="Move right">
                     ▶

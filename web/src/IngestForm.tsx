@@ -1,30 +1,32 @@
 import { useState, type FormEvent } from "react";
-import { api, type ApiSession, type Health } from "./api";
+import { api, type ApiSession, type BatchView, type Health } from "./api";
+import { DEFAULT_UI_OPTIONS, ExtractOptionsFields, type UiExtractOptions } from "./ExtractOptionsFields";
 
 interface Props {
   health: Health;
   onDone: (session: ApiSession, message: string) => void;
+  /** Several videos were submitted as a batch (processed in the background). */
+  onBatch: (view: BatchView) => void;
   onError: (message: string) => void;
 }
 
-export function IngestForm({ health, onDone, onError }: Props) {
+export function IngestForm({ health, onDone, onBatch, onError }: Props) {
   const [source, setSource] = useState<"upload" | "path">("upload");
-  const [file, setFile] = useState<File | null>(null);
-  const [localPath, setLocalPath] = useState("");
+  const [files, setFiles] = useState<File[]>([]);
+  const [localPaths, setLocalPaths] = useState("");
   const [name, setName] = useState("");
   const [analyze, setAnalyze] = useState(true);
   const [provider, setProvider] = useState(health.defaultProvider);
   const [language, setLanguage] = useState("");
   const [currency, setCurrency] = useState("");
-  const [minStableSec, setMinStableSec] = useState(1.5);
-  const [motionThreshold, setMotionThreshold] = useState(0.06);
-  const [maxFrames, setMaxFrames] = useState(4);
-  const [sampleFps, setSampleFps] = useState(4);
+  const [options, setOptions] = useState<UiExtractOptions>(DEFAULT_UI_OPTIONS);
   const [busy, setBusy] = useState(false);
+
+  const paths = localPaths.split(/\r?\n/).map((p) => p.trim()).filter(Boolean);
+  const count = source === "upload" ? files.length : paths.length;
 
   async function submit(e: FormEvent) {
     e.preventDefault();
-    const options = { minStableSec, motionThreshold, maxFrames, sampleFps };
     const hints = {
       ...(language && { language }),
       ...(currency && { currency: currency.toUpperCase() }),
@@ -32,11 +34,28 @@ export function IngestForm({ health, onDone, onError }: Props) {
     };
     setBusy(true);
     try {
+      if (count === 0) throw new Error(source === "upload" ? "Choose one or more video files first" : "Enter at least one local video path");
+      if (count > 1) {
+        let view: BatchView;
+        if (source === "upload") {
+          const form = new FormData();
+          for (const f of files) form.append("video", f);
+          form.set("options", JSON.stringify(options));
+          form.set("hints", JSON.stringify(hints));
+          form.set("analyze", String(analyze));
+          form.set("provider", provider);
+          if (name) form.set("name", name);
+          view = await api.ingestBatch(form);
+        } else {
+          view = await api.ingestBatch({ paths, name: name || undefined, options, hints, analyze, provider });
+        }
+        onBatch(view);
+        return;
+      }
       let res;
       if (source === "upload") {
-        if (!file) throw new Error("Choose a video file first");
         const form = new FormData();
-        form.set("video", file);
+        form.set("video", files[0]!);
         form.set("options", JSON.stringify(options));
         form.set("hints", JSON.stringify(hints));
         form.set("analyze", String(analyze));
@@ -44,8 +63,7 @@ export function IngestForm({ health, onDone, onError }: Props) {
         if (name) form.set("name", name);
         res = await api.ingest(form);
       } else {
-        if (!localPath.trim()) throw new Error("Enter a local video path");
-        res = await api.ingest({ path: localPath.trim(), name: name || undefined, options, hints, analyze, provider });
+        res = await api.ingest({ path: paths[0], name: name || undefined, options, hints, analyze, provider });
       }
       const a = res.analysis;
       onDone(res.session, `Detected ${res.session.items.length} item(s)${a ? `, analyzed ${a.analyzed}${a.failed.length ? ` (${a.failed.length} failed)` : ""}` : ""}`);
@@ -58,30 +76,35 @@ export function IngestForm({ health, onDone, onError }: Props) {
 
   return (
     <form className="panel ingest" onSubmit={submit}>
-      <h2>Ingest a video</h2>
-      <p className="muted">One continuous video: place an item on the table, hold still ~2 s, swap to the next.</p>
+      <h2>Ingest video(s)</h2>
+      <p className="muted">
+        One continuous video per batch of items: place an item on the table, hold still ~2 s, swap to the next. Select several videos to ingest them as a
+        batch (one session per video).
+      </p>
       <div className="seg">
         <button type="button" className={source === "upload" ? "active" : ""} onClick={() => setSource("upload")}>
-          Upload file
+          Upload files
         </button>
         <button type="button" className={source === "path" ? "active" : ""} onClick={() => setSource("path")}>
-          Local path
+          Local paths
         </button>
       </div>
       <div className="grid">
         {source === "upload" ? (
           <label className="wide">
-            Video file
-            <input type="file" accept="video/*" onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
+            Video file(s)
+            <input type="file" accept="video/*" multiple onChange={(e) => setFiles(Array.from(e.target.files ?? []))} />
+            {files.length > 1 && <small className="muted">{files.length} videos → batch</small>}
           </label>
         ) : (
           <label className="wide">
-            Local path (on this machine)
-            <input value={localPath} onChange={(e) => setLocalPath(e.target.value)} placeholder="/home/me/Videos/haul.mp4" />
+            Local path(s) on this machine, one per line
+            <textarea rows={Math.min(6, Math.max(2, paths.length + 1))} value={localPaths} onChange={(e) => setLocalPaths(e.target.value)} placeholder="/home/me/Videos/haul.mp4" />
+            {paths.length > 1 && <small className="muted">{paths.length} videos → batch</small>}
           </label>
         )}
         <label>
-          Session name
+          {count > 1 ? "Batch name" : "Session name"}
           <input value={name} onChange={(e) => setName(e.target.value)} placeholder="optional" />
         </label>
         <label>
@@ -108,29 +131,12 @@ export function IngestForm({ health, onDone, onError }: Props) {
         </label>
       </div>
       <details>
-        <summary>Extraction options</summary>
-        <div className="grid">
-          <label>
-            Min still seconds
-            <input type="number" step="0.1" min="0.2" value={minStableSec} onChange={(e) => setMinStableSec(Number(e.target.value))} />
-          </label>
-          <label>
-            Motion threshold (0–1)
-            <input type="number" step="0.005" min="0.005" max="1" value={motionThreshold} onChange={(e) => setMotionThreshold(Number(e.target.value))} />
-          </label>
-          <label>
-            Frames per item
-            <input type="number" min="1" max="10" value={maxFrames} onChange={(e) => setMaxFrames(Number(e.target.value))} />
-          </label>
-          <label>
-            Sample fps
-            <input type="number" step="0.5" min="0.5" max="30" value={sampleFps} onChange={(e) => setSampleFps(Number(e.target.value))} />
-          </label>
-        </div>
+        <summary>Extraction &amp; photo processing options</summary>
+        <ExtractOptionsFields value={options} onChange={setOptions} />
       </details>
       <div className="row-end">
         <button className="btn primary" disabled={busy}>
-          {busy ? "Processing video…" : "Extract items"}
+          {busy ? (count > 1 ? "Uploading…" : "Processing video…") : count > 1 ? `Extract items from ${count} videos` : "Extract items"}
         </button>
       </div>
     </form>

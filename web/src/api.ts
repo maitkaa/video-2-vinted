@@ -1,8 +1,8 @@
-import type { Item, ListerResult, ListingDraft, ListingEdits, Session, SessionSummary } from "../../src/types/index.js";
+import type { Batch, ExtractOptions, Item, ListerResult, ListingDraft, ListingEdits, Session, SessionSummary } from "../../src/types/index.js";
 
-export type { ListerResult, ListingDraft, ListingEdits, SessionSummary };
+export type { Batch, ExtractOptions, ListerResult, ListingDraft, ListingEdits, SessionSummary };
 import type { Condition } from "../../src/types/index.js";
-export type { Condition, Frame, ReviewStatus } from "../../src/types/index.js";
+export type { BatchEntry, Condition, Frame, FrameProcessing, ReviewStatus } from "../../src/types/index.js";
 
 // Runtime constants mirrored from src/types (type-checked against them) so zod stays out of the UI bundle.
 export const CONDITION_LABELS = {
@@ -39,11 +39,26 @@ export interface ListJob {
   error: string | null;
 }
 
+export interface ReextractResult {
+  session: ApiSession;
+  mode: "session" | "items";
+  updated: string[];
+  added: string[];
+  removed: string[];
+  frozen: string[];
+}
+
+export interface BatchView {
+  batch: Batch;
+  sessions: SessionSummary[];
+}
+
 export class ApiError extends Error {
   constructor(
     message: string,
     readonly status: number,
     readonly code?: string,
+    readonly details?: unknown,
   ) {
     super(message);
   }
@@ -57,8 +72,8 @@ async function request<T>(method: string, url: string, body?: unknown): Promise<
     init.headers = { "content-type": "application/json" };
   }
   const res = await fetch(url, init);
-  const data = (await res.json().catch(() => ({}))) as { error?: { message?: string; code?: string } };
-  if (!res.ok) throw new ApiError(data.error?.message ?? `HTTP ${res.status}`, res.status, data.error?.code);
+  const data = (await res.json().catch(() => ({}))) as { error?: { message?: string; code?: string; details?: unknown } };
+  if (!res.ok) throw new ApiError(data.error?.message ?? `HTTP ${res.status}`, res.status, data.error?.code, data.error?.details);
   return data as T;
 }
 
@@ -85,5 +100,10 @@ export const api = {
   list: (id: string, body: { mode: string; domain?: string }) =>
     request<{ session?: ApiSession; results?: ListerResult[]; job?: ListJob }>("POST", `${s(id)}/list`, body),
   job: (jobId: string) => request<{ job: ListJob }>("GET", `/api/jobs/${encodeURIComponent(jobId)}`),
+  reextract: (id: string, body: { options?: Partial<ExtractOptions>; itemIds?: string[]; force?: boolean }) =>
+    request<ReextractResult>("POST", `${s(id)}/reextract`, body),
+  ingestBatch: (body: FormData | Record<string, unknown>) => request<BatchView>("POST", "/api/batches", body),
+  batch: (batchId: string) => request<BatchView>("GET", `/api/batches/${encodeURIComponent(batchId)}`),
+  batches: () => request<{ batches: Batch[] }>("GET", "/api/batches"),
   frameUrl: (id: string, filename: string) => `${s(id)}/frames/${encodeURIComponent(filename)}`,
 };

@@ -471,7 +471,8 @@ details summary {
   display: block;
   width: 100%;
   aspect-ratio: 4 / 3;
-  object-fit: cover;
+  /* contain: show auto-cropped photos and label crops in full */
+  object-fit: contain;
 }
 .photo .sharp {
   position: absolute;
@@ -582,4 +583,55 @@ details summary {
   color: var(--muted);
   font-size: 0.8rem;
   text-align: center;
+}
+
+/* ---------- Wave V2: processed/original frames, label crops, batches, re-extract ---------- */
+.photo .variant {
+  position: absolute;
+  left: 6px;
+  bottom: 38px;
+  font-size: 11px;
+  border: 0;
+  border-radius: 999px;
+  padding: 2px 8px;
+  cursor: pointer;
+  background: rgba(0, 0, 0, 0.55);
+  color: #fff;
+}
+.photo .variant.on {
+  background: var(--brand);
+  color: var(--brand-ink);
+}
+.photo .role {
+  position: absolute;
+  left: 6px;
+  bottom: 38px;
+  font-size: 11px;
+  border-radius: 999px;
+  padding: 2px 8px;
+  background: var(--warn);
+  color: #fff;
+}
+.photo.label {
+  border: 2px dashed var(--warn);
+}
+.label-info {
+  margin: 0 0 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--warn) 12%, transparent);
+  font-size: 0.9em;
+}
+.panel.reextract .grid {
+  margin-bottom: 8px;
+}
+.badge.be-queued,
+.badge.be-running {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.badge.be-done {
+  background: color-mix(in srgb, var(--ok) 18%, transparent);
+}
+.badge.be-failed {
+  background: color-mix(in srgb, var(--bad) 18%, transparent);
 }
