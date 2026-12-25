@@ -1,5 +1,8 @@
 import { useState, type FormEvent } from "react";
-import { api, type ApiSession, type BatchView, type Health } from "./api";
+import { LISTING_LANGUAGES, api, type ApiSession, type BatchView, type Health } from "./api";
+
+/** Mirrors SUPPORTED_DOMAINS in src/types/locale.ts. */
+const DOMAINS = ["vinted.lt", "vinted.ee", "vinted.de", "vinted.fr", "vinted.co.uk", "vinted.it", "vinted.es", "vinted.pl", "vinted.com"];
 import { DEFAULT_UI_OPTIONS, ExtractOptionsFields, type UiExtractOptions } from "./ExtractOptionsFields";
 
 interface Props {
@@ -19,6 +22,7 @@ export function IngestForm({ health, onDone, onBatch, onError }: Props) {
   const [provider, setProvider] = useState(health.defaultProvider);
   const [language, setLanguage] = useState("");
   const [currency, setCurrency] = useState("");
+  const [domain, setDomain] = useState("");
   const [options, setOptions] = useState<UiExtractOptions>(DEFAULT_UI_OPTIONS);
   const [busy, setBusy] = useState(false);
 
@@ -30,7 +34,8 @@ export function IngestForm({ health, onDone, onBatch, onError }: Props) {
     const hints = {
       ...(language && { language }),
       ...(currency && { currency: currency.toUpperCase() }),
-      domain: health.vintedDomain,
+      // Only an explicit choice is stored on the session; otherwise the server default ($VINTED_DOMAIN) applies.
+      ...(domain && { domain: `https://www.${domain}` }),
     };
     setBusy(true);
     try {
@@ -122,8 +127,26 @@ export function IngestForm({ health, onDone, onBatch, onError }: Props) {
           <input type="checkbox" checked={analyze} onChange={(e) => setAnalyze(e.target.checked)} /> Analyze right away
         </label>
         <label>
-          Language
-          <input value={language} onChange={(e) => setLanguage(e.target.value)} placeholder="auto from domain" />
+          Vinted domain
+          <select value={domain} onChange={(e) => setDomain(e.target.value)}>
+            <option value="">{health.defaultLocale.domain.replace(/^https:\/\/www\./, "")} (default)</option>
+            {DOMAINS.map((d) => (
+              <option key={d} value={d}>
+                {d}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          Listing language
+          <select value={language} onChange={(e) => setLanguage(e.target.value)}>
+            <option value="">auto from domain</option>
+            {LISTING_LANGUAGES.map((l) => (
+              <option key={l} value={l}>
+                {l}
+              </option>
+            ))}
+          </select>
         </label>
         <label>
           Currency

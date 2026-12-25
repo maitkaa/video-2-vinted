@@ -644,3 +644,13 @@ details summary {
   color: var(--warn);
   font-weight: 600;
 }
+
+/* Wave V3: locale, taxonomy chips, price comps */
+.group.locale { align-items: center; gap: 0.35rem; }
+.small { font-size: 0.8rem; }
+.tax { display: block; margin-top: 0.2rem; font-size: 0.78rem; line-height: 1.2; }
+.tax.ok { color: #1f7a3d; }
+.tax.review { color: #9a6700; }
+.tax.unmapped { color: #b42318; }
+.comps { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-top: 0.25rem; }
+.comps .suggestion { font-size: 0.9rem; cursor: help; }

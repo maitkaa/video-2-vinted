@@ -1,5 +1,25 @@
 import { useEffect, useMemo, useState } from "react";
-import { CONDITION_LABELS, VINTED_CONDITIONS, VINTED_LIMITS, api, type ApiItem, type ApiSession, type Condition, type Frame } from "./api";
+import { CONDITION_LABELS, VINTED_CONDITIONS, VINTED_LIMITS, api, type ApiItem, type ApiSession, type Condition, type Frame, type TaxonomyCatalog, type TaxonomyMatch } from "./api";
+
+/** Shows how a saved field value maps onto the built-in Vinted taxonomy (localized label + confidence). */
+function TaxChip({ m }: { m: TaxonomyMatch | undefined }) {
+  if (!m || m.status === "empty") return null;
+  if (m.status === "unmapped") {
+    return (
+      <small className="tax unmapped" title={`${m.note ?? ""}${m.alternatives?.length ? `\nClosest: ${m.alternatives.map((a) => a.label).join(" · ")}` : ""}`}>
+        ⚠ not in built-in taxonomy — kept as typed, check in Vinted
+      </small>
+    );
+  }
+  const tip = [`Built-in taxonomy key: ${m.key} (internal slug, not a Vinted id)`, `Match: ${m.method}, ${Math.round(m.confidence * 100)}%`, m.note, m.alternatives?.length ? `Also possible: ${m.alternatives.map((a) => a.label).join(" · ")}` : null]
+    .filter(Boolean)
+    .join("\n");
+  return (
+    <small className={`tax ${m.needsReview ? "review" : "ok"}`} title={tip}>
+      {m.needsReview ? "≈" : "✓"} {m.label} <span className="muted">{Math.round(m.confidence * 100)}%</span>
+    </small>
+  );
+}
 
 function processingTitle(f: Frame): string {
   const notes = f.processing?.notes ?? [];
@@ -13,6 +33,8 @@ interface Props {
   next: ApiItem | null;
   /** Max photos per item (session `photoCap`). */
   photoCap: number;
+  /** Built-in taxonomy in the session's label language (localized categories / conditions). */
+  catalog: TaxonomyCatalog | null;
   onSession: (s: ApiSession) => void;
   onError: (message: string) => void;
 }
@@ -79,7 +101,7 @@ function fmtTime(sec: number) {
   return `${m}:${s}`;
 }
 
-export function ItemCard({ sessionId, item, next, photoCap, onSession, onError }: Props) {
+export function ItemCard({ sessionId, item, next, photoCap, catalog, onSession, onError }: Props) {
   const [form, setForm] = useState<FormState>(() => toForm(item));
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -119,6 +141,15 @@ export function ItemCard({ sessionId, item, next, photoCap, onSession, onError }
   const patch = (body: Record<string, unknown>, keepDirty = false) => call(() => api.patchItem(sessionId, item.id, body), keepDirty);
   const withFields = (extra: Record<string, unknown>) => (dirty ? { fields: toFields(form), ...extra } : extra);
 
+  const tax = item.taxonomy;
+  const conditionLabel = (c: Condition) => catalog?.conditions.find((x) => x.key === c)?.label ?? CONDITION_LABELS[c];
+  const comps = item.priceComps ?? null;
+  const userPrice = item.edits.proposedPrice !== undefined;
+  const applyComps = () => {
+    if (!comps) return;
+    setForm((f) => ({ ...f, min: String(comps.min), recommended: String(comps.recommended), max: String(comps.max), currency: comps.currency }));
+    setDirty(true);
+  };
   const price = Number(form.recommended);
   const priceOrdered = Number(form.min) <= price && price <= Number(form.max);
 
@@ -255,22 +286,31 @@ export function ItemCard({ sessionId, item, next, photoCap, onSession, onError }
           </label>
           <label>
             Brand
-            <input value={form.brand} onChange={(e) => set("brand", e.target.value)} disabled={locked} />
+            <input value={form.brand} onChange={(e) => set("brand", e.target.value)} disabled={locked} list="v2v-brands" />
+            <TaxChip m={tax?.brand} />
           </label>
           <label>
             Size
             <input value={form.size} onChange={(e) => set("size", e.target.value)} disabled={locked} />
+            <TaxChip m={tax?.size} />
           </label>
           <label className="wide">
             Category
-            <input value={form.category} onChange={(e) => set("category", e.target.value)} placeholder="Women > Clothing > Dresses" disabled={locked} />
+            <input
+              value={form.category}
+              onChange={(e) => set("category", e.target.value)}
+              placeholder={catalog?.categories.find((c) => c.key === "women/clothing/dresses")?.label ?? "Women > Clothing > Dresses"}
+              disabled={locked}
+              list="v2v-categories"
+            />
+            <TaxChip m={tax?.category} />
           </label>
           <label>
             Condition
             <select value={form.condition} onChange={(e) => set("condition", e.target.value as Condition)} disabled={locked}>
               {VINTED_CONDITIONS.map((c) => (
                 <option key={c} value={c}>
-                  {CONDITION_LABELS[c]}
+                  {conditionLabel(c)}
                 </option>
               ))}
             </select>
@@ -307,12 +347,47 @@ export function ItemCard({ sessionId, item, next, photoCap, onSession, onError }
               <input value={form.currency} maxLength={3} onChange={(e) => set("currency", e.target.value)} disabled={locked} />
             </label>
             {!priceOrdered && <p className="hint">Prices will be re-ordered so min ≤ recommended ≤ max on save.</p>}
+            <div className="comps wide">
+              <button
+                type="button"
+                className="btn ghost small"
+                disabled={busy || !item.listing}
+                title={item.listing ? "Suggest a price range from comparable items (offline reference table, or your external provider). Your price is not changed." : "Analyze or fill the form first"}
+                onClick={() => void call(() => api.priceComps(sessionId, item.id), true)}
+              >
+                💡 Suggest price
+              </button>
+              {comps && (
+                <>
+                  <span className="suggestion" title={`${comps.reasoning}${comps.fallbackReason ? `\n\nOffline fallback: ${comps.fallbackReason}` : ""}`}>
+                    {comps.min.toFixed(2)} – <strong>{comps.recommended.toFixed(2)}</strong> – {comps.max.toFixed(2)} {comps.currency}{" "}
+                    <span className="muted">
+                      · {comps.source === "offline" ? "offline reference (rough guidance)" : comps.source}
+                      {comps.comps !== null ? ` · ${comps.comps} comps` : ""}
+                      {comps.fallbackReason ? " · fallback" : ""}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    className="btn ghost small"
+                    disabled={busy || locked}
+                    title={userPrice ? "You set this price yourself: applying replaces it in the form (nothing is saved until you click Save)" : "Copy into the price fields (nothing is saved until you click Save)"}
+                    onClick={applyComps}
+                  >
+                    Apply{userPrice ? " (replaces your price)" : ""}
+                  </button>
+                </>
+              )}
+            </div>
             <label className="wide">
               Price reasoning
               <textarea rows={2} value={form.priceReasoning} onChange={(e) => set("priceReasoning", e.target.value)} disabled={locked} />
             </label>
           </fieldset>
 
+          {tax && tax.review.length > 0 && !locked && (
+            <p className="hint wide">Check in Vinted: {tax.review.join(", ")} (not mapped or low confidence in the built-in taxonomy)</p>
+          )}
           {item.approvalProblems.length > 0 && item.status !== "approved" && !locked && (
             <p className="hint wide">Before approving: {item.approvalProblems.join(" · ")}</p>
           )}

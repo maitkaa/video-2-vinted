@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { api, type ApiSession, type BatchView, type Health, type ListJob, type ListerResult, type ReviewStatus, type SessionSummary } from "./api";
+import { api, type ApiSession, type BatchView, type Health, type ListJob, type ListerResult, type ReviewStatus, type SessionSummary, type TaxonomyCatalog } from "./api";
+import { LocaleBar } from "./LocaleBar";
 import { IngestForm } from "./IngestForm";
 import { ItemCard } from "./ItemCard";
 import { ReextractPanel } from "./ReextractPanel";
@@ -26,7 +27,7 @@ export function App() {
   const [feedback, setFeedback] = useState<Feedback>(null);
   const [provider, setProvider] = useState("mock");
   const [listMode, setListMode] = useState<"dry-run" | "assisted" | "draft">("dry-run");
-  const [domain, setDomain] = useState("");
+  const [catalog, setCatalog] = useState<TaxonomyCatalog | null>(null);
   const [job, setJob] = useState<ListJob | null>(null);
   const [batchView, setBatchView] = useState<BatchView | null>(null);
   const [showReextract, setShowReextract] = useState(false);
@@ -41,7 +42,6 @@ export function App() {
     void api.health().then((h) => {
       setHealth(h);
       setProvider(h.defaultProvider);
-      setDomain(h.vintedDomain);
     });
     void refreshSessions().then((list) => {
       setSessionId((cur) => cur ?? list[0]?.id ?? null);
@@ -59,6 +59,16 @@ export function App() {
       (err: Error) => setFeedback({ kind: "error", title: err.message }),
     );
   }, [sessionId]);
+
+  // Built-in taxonomy (localized categories / conditions) for the session's label language.
+  const taxLang = session?.resolvedLocale.taxonomyLanguage ?? health?.defaultLocale.taxonomyLanguage ?? null;
+  useEffect(() => {
+    if (!taxLang) return;
+    api.taxonomy(taxLang).then(
+      ({ taxonomy }) => setCatalog(taxonomy),
+      () => setCatalog(null),
+    );
+  }, [taxLang]);
 
   // Poll a running browser listing job.
   useEffect(() => {
@@ -275,6 +285,27 @@ export function App() {
                   {busy === "analyze" ? "Analyzing…" : "✨ Analyze pending"}
                 </button>
               </div>
+              <LocaleBar session={session} catalog={catalog} busy={!!busy} onSession={onSession} onError={(msg) => setFeedback({ kind: "error", title: msg })} />
+              <button
+                className="btn"
+                disabled={!!busy}
+                title={`Suggest prices for all items (${health?.priceComps.external ? "external price-comps provider, offline fallback" : "offline reference table"}). Prices are not changed; apply per item.`}
+                onClick={() =>
+                  run("comps", async () => {
+                    const r = await api.sessionPriceComps(session.id);
+                    onSession(r.session);
+                    const got = r.suggestions.filter((x) => x.suggestion);
+                    const fell = got.filter((x) => x.suggestion!.fallbackReason);
+                    setFeedback({
+                      kind: "ok",
+                      title: `💡 Price suggestions for ${got.length} item(s) — shown next to each price; nothing was changed`,
+                      lines: [...r.suggestions.filter((x) => x.note).map((x) => `${x.itemId}: ${x.note}`), ...(fell.length ? [`Offline fallback used: ${fell[0]!.suggestion!.fallbackReason}`] : [])],
+                    });
+                  })
+                }
+              >
+                {busy === "comps" ? "Pricing…" : "💡 Suggest prices"}
+              </button>
               <button className="btn" disabled={!!busy} onClick={() => setShowReextract((v) => !v)} title="Re-run extraction with different options">
                 ⟳ Re-extract…
               </button>
@@ -298,13 +329,12 @@ export function App() {
                   <option value="assisted">Assisted (you click Upload)</option>
                   <option value="draft">Save as Vinted draft</option>
                 </select>
-                <input className="domain" value={domain} onChange={(e) => setDomain(e.target.value)} aria-label="Vinted domain" />
                 <button
                   className="btn accent"
                   disabled={!!busy || counts.approved === 0 || job?.status === "running"}
                   onClick={() =>
                     run("list", async () => {
-                      const r = await api.list(session.id, { mode: listMode, domain });
+                      const r = await api.list(session.id, { mode: listMode, domain: session.resolvedLocale.domain });
                       if (r.job) {
                         setJob(r.job);
                         setFeedback({ kind: "info", title: "Browser opened — fill-in is running. Nothing is submitted without you." });
@@ -315,7 +345,7 @@ export function App() {
                     })
                   }
                 >
-                  {busy === "list" ? "Working…" : `🛍 List approved on Vinted`}
+                  {busy === "list" ? "Working…" : `🛍 List approved on ${session.resolvedLocale.domain.replace(/^https:\/\/www\./, "")}`}
                 </button>
               </div>
             </div>
@@ -350,6 +380,13 @@ export function App() {
             </span>
           </nav>
 
+          <datalist id="v2v-categories">
+            {catalog?.categories.filter((c) => c.depth > 1).map((c) => <option key={c.key} value={c.label} />)}
+          </datalist>
+          <datalist id="v2v-brands">
+            {catalog?.brands.map((b) => <option key={b} value={b} />)}
+          </datalist>
+
           <main className="items">
             {visible.length === 0 && <p className="empty">No items in this view.</p>}
             {visible.map((item) => {
@@ -361,6 +398,7 @@ export function App() {
                   item={item}
                   next={session.items[idx + 1] ?? null}
                   photoCap={session.photoCap}
+                  catalog={catalog}
                   onSession={onSession}
                   onError={(msg) => setFeedback({ kind: "error", title: msg })}
                 />
