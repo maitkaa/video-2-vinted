@@ -5,7 +5,26 @@ import type { ExtractOptionsInput, Item, Session } from "../types/index.js";
 import type { WorkspaceStore } from "../store/store.js";
 import { AppError } from "../util/errors.js";
 import { nowIso, sessionId as newSessionId, shortId } from "../util/misc.js";
-import { extractItems } from "./extract.js";
+import { extractItems, type ExtractedItem } from "./extract.js";
+
+/** A fresh pending item from an extracted segment. */
+export function newItemFromExtracted(it: Pick<ExtractedItem, "startSec" | "endSec" | "frames">, index: number, now = nowIso()): Item {
+  return {
+    id: shortId("it-"),
+    index,
+    startSec: it.startSec,
+    endSec: it.endSec,
+    status: "pending",
+    frames: it.frames,
+    draft: null,
+    edits: {},
+    aiProvider: null,
+    analyzedAt: null,
+    error: null,
+    results: [],
+    updatedAt: now,
+  };
+}
 
 export interface IngestInput {
   /** Path of the video on disk (uploaded copy or user-provided local path). */
@@ -15,6 +34,8 @@ export interface IngestInput {
   options?: ExtractOptionsInput;
   /** Pre-allocated session id (used by uploads that already wrote into the session dir). */
   sessionId?: string;
+  /** Batch this session belongs to (multi-video ingest). */
+  batchId?: string;
   onProgress?: (msg: string) => void;
 }
 
@@ -27,26 +48,15 @@ export async function ingestVideo(store: WorkspaceStore, input: IngestInput): Pr
   try {
     const result = await extractItems(videoPath, store.framesDir(id), input.options ?? {}, input.onProgress);
     const now = nowIso();
-    const items: Item[] = result.items.map((it, index) => ({
-      id: shortId("it-"),
-      index,
-      startSec: it.startSec,
-      endSec: it.endSec,
-      status: "pending",
-      frames: it.frames,
-      draft: null,
-      edits: {},
-      aiProvider: null,
-      analyzedAt: null,
-      error: null,
-      results: [],
-      updatedAt: now,
-    }));
+    const items: Item[] = result.items.map((it, index) => newItemFromExtracted(it, index, now));
+    const enhanced = items.reduce((n, it) => n + it.frames.filter((f) => f.processedFilename).length, 0);
+    const labels = items.reduce((n, it) => n + it.frames.filter((f) => f.role === "label").length, 0);
     const originalName = input.originalName ?? path.basename(videoPath);
     const session: Session = {
       version: 1,
       id,
       name: input.name?.trim() || originalName.replace(/\.[^.]+$/, ""),
+      ...(input.batchId ? { batchId: input.batchId } : {}),
       createdAt: now,
       updatedAt: now,
       video: {
@@ -66,8 +76,9 @@ export async function ingestVideo(store: WorkspaceStore, input: IngestInput): Pr
           at: now,
           level: "info",
           event: "ingest",
-          message: `Detected ${items.length} item(s) in ${result.probe.durationSec.toFixed(1)}s of video`,
+          message: `Detected ${items.length} item(s) in ${result.probe.durationSec.toFixed(1)}s of video (${enhanced} frame(s) enhanced, ${labels} label crop(s))`,
         },
+        ...result.items.flatMap((it) => it.notes.map((message) => ({ at: now, level: "warn" as const, event: "extract", message }))),
       ],
     };
     return await store.create(session);

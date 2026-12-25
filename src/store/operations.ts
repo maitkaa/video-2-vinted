@@ -22,6 +22,11 @@ export function orderedFrames(item: Item): Frame[] {
   return [...item.frames].sort((a, b) => a.order - b.order);
 }
 
+/** Every file a frame references on disk (current, original and processed variants). */
+export function frameFiles(frame: Frame): string[] {
+  return [...new Set([frame.filename, frame.originalFilename, frame.processedFilename].filter((f): f is string => !!f))];
+}
+
 /** Selected frames in photo order (what gets uploaded / exported). */
 export function selectedFrames(item: Item): Frame[] {
   return orderedFrames(item).filter((f) => f.selected);
@@ -31,7 +36,7 @@ function renumberFrames(frames: Frame[]): Frame[] {
   return frames.map((f, i) => ({ ...f, order: i }));
 }
 
-function renumberItems(session: Session): void {
+export function renumberItems(session: Session): void {
   session.items.sort((a, b) => a.startSec - b.startSec || a.index - b.index);
   session.items.forEach((item, i) => (item.index = i));
 }
@@ -67,6 +72,8 @@ export const ItemPatchSchema = z
     frameOrder: z.array(z.string()).optional(),
     /** Convenience: move a single frame left (-1) or right (+1). */
     moveFrame: z.object({ id: z.string(), delta: z.number().int() }).optional(),
+    /** Switch frames between the auto-processed variant and the untouched original. */
+    frameVariants: z.array(z.object({ id: z.string(), variant: z.enum(["processed", "original"]) })).optional(),
   })
   .strict();
 export type ItemPatch = z.infer<typeof ItemPatchSchema>;
@@ -78,7 +85,7 @@ export type ItemPatch = z.infer<typeof ItemPatchSchema>;
 export function applyItemPatch(session: Session, itemId: string, patch: ItemPatch): Item {
   const item = findItem(session, itemId);
   if (item.status === "listed" || item.status === "exported") {
-    const onlyStatus = patch.status !== undefined && !patch.fields && !patch.frames && !patch.frameOrder && !patch.moveFrame;
+    const onlyStatus = patch.status !== undefined && !patch.fields && !patch.frames && !patch.frameOrder && !patch.moveFrame && !patch.frameVariants;
     if (!onlyStatus) throw new AppError(`Item ${itemId} is already ${item.status}; set status back to pending to edit it`, 409, "conflict");
   }
   let contentChanged = false;
@@ -118,6 +125,19 @@ export function applyItemPatch(session: Session, itemId: string, patch: ItemPatc
     frames.splice(to, 0, moved!);
     item.frames = renumberFrames(frames);
     contentChanged = true;
+  }
+
+  if (patch.frameVariants) {
+    for (const change of patch.frameVariants) {
+      const frame = item.frames.find((f) => f.id === change.id);
+      if (!frame) throw new NotFoundError(`Frame not found: ${change.id}`);
+      const target = change.variant === "original" ? (frame.originalFilename ?? frame.filename) : frame.processedFilename;
+      if (!target) throw new AppError(`Frame ${change.id} has no processed variant`);
+      if (frame.filename !== target) {
+        frame.filename = target;
+        contentChanged = true;
+      }
+    }
   }
 
   if (patch.status) {

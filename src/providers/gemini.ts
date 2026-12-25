@@ -1,6 +1,6 @@
 import { normalizeDraft, type ListingDraft } from "../types/index.js";
 import { postJson } from "./http.js";
-import { SYSTEM_PROMPT, buildUserPrompt, encodeImages, extractJson } from "./prompt.js";
+import { SYSTEM_PROMPT, buildUserPrompt, encodeImages, extractJson, labelCount } from "./prompt.js";
 import { ProviderError, type FetchLike, type VisionInput, type VisionProvider } from "./types.js";
 
 export interface GeminiConfig {
@@ -40,7 +40,7 @@ export class GeminiProvider implements VisionProvider {
             role: "user",
             parts: [
               ...images.map((img) => ({ inline_data: { mime_type: img.mime, data: img.base64 } })),
-              { text: buildUserPrompt(input.hints, images.length) },
+              { text: buildUserPrompt(input.hints, images.length, labelCount(input.images)) },
             ],
           },
         ],

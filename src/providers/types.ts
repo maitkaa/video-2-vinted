@@ -1,14 +1,16 @@
-import type { ListingDraft, ProviderHints } from "../types/index.js";
+import type { FrameRole, ListingDraft, ProviderHints } from "../types/index.js";
 
 export interface VisionImage {
   path: string;
   /** Frame metadata (lets the mock provider be deterministic; real providers ignore it). */
   timestampSec?: number;
   sharpness?: number;
+  /** `label` = zoomed label/tag crop for OCR (sent after the photos). Defaults to `photo`. */
+  role?: FrameRole;
 }
 
 export interface VisionInput {
-  /** Selected frames of one item, in photo order. */
+  /** Selected photos of one item in photo order, followed by any label/tag crops (`role: "label"`). */
   images: VisionImage[];
   hints?: ProviderHints;
   /** Stable identifier of the item (used for logging and deterministic mocks). */

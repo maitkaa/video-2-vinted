@@ -6,11 +6,22 @@ export const SYSTEM_PROMPT =
   "You are an expert second-hand fashion and goods reseller who writes accurate, honest Vinted listings from photos. " +
   "You never invent brands, sizes or materials you cannot see; use null when unsure. You reply with JSON only.";
 
-export function buildUserPrompt(hints: ProviderHints = {}, imageCount = 1): string {
+/** Number of zoomed label/tag crops among the images (they are always sent last). */
+export function labelCount(images: readonly VisionImage[]): number {
+  return images.filter((i) => i.role === "label").length;
+}
+
+export function buildUserPrompt(hints: ProviderHints = {}, imageCount = 1, labelImages = 0): string {
   const language = hints.language ?? "en";
   const currency = hints.currency ?? "EUR";
+  const photos = Math.max(0, imageCount - labelImages);
   return [
-    `These ${imageCount} photo(s) show ONE item placed on a table, to be sold on Vinted${hints.domain ? ` (${hints.domain})` : ""}.`,
+    `These ${photos} photo(s) show ONE item placed on a table, to be sold on Vinted${hints.domain ? ` (${hints.domain})` : ""}.`,
+    labelImages > 0
+      ? `The last ${labelImages} image(s) are ZOOMED CROPS of labels, tags or barcodes found on the same item (they are not listing photos). ` +
+        "Read them carefully: take brand, size and material composition from them when legible (they beat guesses from the photos). " +
+        "Copy the legible label text verbatim into labelInfo.text; never invent text you cannot read."
+      : "",
     `Write the listing in language "${language}". Prices in ${currency}, realistic for the second-hand market.`,
     "Read visible labels/tags for brand, size and materials. Note any visible flaws honestly.",
     hints.notes ? `Seller notes: ${hints.notes}` : "",
@@ -28,7 +39,10 @@ export function buildUserPrompt(hints: ProviderHints = {}, imageCount = 1): stri
     `  "proposedPrice": { "min": number, "recommended": number, "max": number, "currency": "${currency}" },`,
     '  "priceReasoning": string,',
     '  "confidence": number between 0 and 1,',
-    `  "language": "${language}"`,
+    `  "language": "${language}"${labelImages > 0 ? "," : ""}`,
+    labelImages > 0
+      ? '  "labelInfo": { "text": string | null, "brand": string | null, "size": string | null, "materials": string[], "barcode": string | null } | null'
+      : "",
     "}",
   ]
     .filter(Boolean)

@@ -9,6 +9,10 @@ export interface SyntheticVideoOptions {
   transitionSec?: number;
   /** Seconds of slight defocus (gaussian blur) at the start of each hold, like autofocus hunting. */
   blurLeadSec?: number;
+  /** Replace the full-frame textured items with tabletop scenes (item on a plain table). */
+  scenes?: TabletopOptions[];
+  /** Output file name inside `outDir`. */
+  fileName?: string;
 }
 
 /** Static, textured "items" (geq expressions that don't depend on time → perfectly still). */
@@ -29,7 +33,7 @@ const ITEMS = [
  */
 export function generateSyntheticItemsVideo(outDir: string, opts: SyntheticVideoOptions = {}) {
   const { width = 320, height = 240, fps = 25, holdSec = 2, transitionSec = 1, blurLeadSec = 0.5 } = opts;
-  const out = path.join(outDir, "synthetic-items.mp4");
+  const out = path.join(outDir, opts.fileName ?? "synthetic-items.mp4");
   const inputs: string[] = [];
   const labels: string[] = [];
   const timeline: Array<{ startSec: number; endSec: number; sharpFromSec: number }> = [];
@@ -52,11 +56,14 @@ export function generateSyntheticItemsVideo(outDir: string, opts: SyntheticVideo
     t += transitionSec;
   };
   addTransition();
-  for (const item of ITEMS) {
-    if (blurLeadSec > 0) {
-      inputs.push("-f", "lavfi", "-i", `nullsrc=s=${width}x${height}:r=${fps}:d=${blurLeadSec},${item},gblur=sigma=1.5`);
-    }
-    inputs.push("-f", "lavfi", "-i", `nullsrc=s=${width}x${height}:r=${fps}:d=${holdSec - blurLeadSec},${item}`);
+  const scenes = opts.scenes ?? ITEMS;
+  for (const item of scenes) {
+    const src = (d: number, extra = "") =>
+      typeof item === "string"
+        ? `nullsrc=s=${width}x${height}:r=${fps}:d=${d},${item}${extra ? `,${extra}` : ""}`
+        : tabletopGraph({ width, height, ...item }, d, fps, extra);
+    if (blurLeadSec > 0) inputs.push("-f", "lavfi", "-i", src(blurLeadSec, "gblur=sigma=1.5"));
+    inputs.push("-f", "lavfi", "-i", src(holdSec - blurLeadSec));
     timeline.push({ startSec: t, endSec: t + holdSec, sharpFromSec: t + blurLeadSec });
     t += holdSec;
     addTransition();
@@ -80,4 +87,93 @@ export function writeTestJpg(file: string, color = "0x3366cc", size = "64x48"): 
     encoding: "utf8",
   });
   if (res.status !== 0) throw new Error(`ffmpeg failed to write jpg: ${res.stderr}`);
+}
+
+export interface TabletopOptions {
+  width?: number;
+  height?: number;
+  /** Table colour (plain surface). */
+  background?: string;
+  itemColor?: string;
+  itemWidth?: number;
+  itemHeight?: number;
+  /** Clockwise rotation of the item in degrees. */
+  angleDeg?: number;
+  /** Item centre (px). Defaults to the frame centre. */
+  cx?: number;
+  cy?: number;
+  /** Draw a white care label with barcode-like black bars on the item. */
+  label?: boolean;
+  /** Global brightness multiplier (< 1 = dim lighting). */
+  brightness?: number;
+}
+
+/** Ground truth for a tabletop scene: axis-aligned bounds of the rotated item + label centre (px). */
+export function tabletopTruth(opts: TabletopOptions = {}) {
+  const { width = 640, height = 480, itemWidth = 220, itemHeight = 280, angleDeg = 0 } = opts;
+  const cx = opts.cx ?? width / 2;
+  const cy = opts.cy ?? height / 2;
+  const a = (angleDeg * Math.PI) / 180;
+  const bw = itemWidth * Math.abs(Math.cos(a)) + itemHeight * Math.abs(Math.sin(a));
+  const bh = itemWidth * Math.abs(Math.sin(a)) + itemHeight * Math.abs(Math.cos(a));
+  // Label sits at item-local offset (-itemWidth*0.2, -itemHeight*0.25) from the item centre.
+  const lx = -itemWidth * 0.2;
+  const ly = -itemHeight * 0.25;
+  return {
+    box: { x0: cx - bw / 2, y0: cy - bh / 2, x1: cx + bw / 2, y1: cy + bh / 2 },
+    label: { x: cx + lx * Math.cos(a) - ly * Math.sin(a), y: cy + lx * Math.sin(a) + ly * Math.cos(a) },
+  };
+}
+
+/**
+ * lavfi graph of one item lying on a plain table (static, so it's perfectly still in videos).
+ * `extra` filters are appended to the final frame (e.g. blur).
+ */
+export function tabletopGraph(opts: TabletopOptions = {}, durationSec = 0.04, fps = 25, extra = ""): string {
+  const {
+    width = 640,
+    height = 480,
+    background = "0xd8d4cc",
+    itemColor = "0x2b3f73",
+    itemWidth = 220,
+    itemHeight = 280,
+    angleDeg = 0,
+    label = false,
+    brightness = 1,
+  } = opts;
+  const cx = opts.cx ?? width / 2;
+  const cy = opts.cy ?? height / 2;
+  const d = `r=${fps}:d=${durationSec}`;
+  const draw: string[] = [];
+  if (label) {
+    const lw = Math.round(itemWidth * 0.36);
+    const lh = Math.round(itemHeight * 0.2);
+    const lx = Math.round(itemWidth / 2 - itemWidth * 0.2 - lw / 2);
+    const ly = Math.round(itemHeight / 2 - itemHeight * 0.25 - lh / 2);
+    draw.push(`drawbox=x=${lx}:y=${ly}:w=${lw}:h=${lh}:c=white:t=fill`);
+    // Barcode-like bars of varying width + two "text" lines.
+    let x = lx + 4;
+    let k = 0;
+    while (x < lx + lw - 6) {
+      const bw = 1 + ((k * 7) % 3);
+      draw.push(`drawbox=x=${x}:y=${ly + 4}:w=${bw}:h=${Math.round(lh * 0.5)}:c=black:t=fill`);
+      x += bw + 2 + (k % 2);
+      k++;
+    }
+    for (let line = 0; line < 2; line++) {
+      const y = ly + Math.round(lh * 0.62) + line * 5;
+      for (let xx = lx + 4; xx < lx + lw - 8; xx += 7) draw.push(`drawbox=x=${xx}:y=${y}:w=5:h=2:c=black:t=fill`);
+    }
+  }
+  const ang = `${angleDeg}*PI/180`;
+  const item = [`color=c=${itemColor}:s=${itemWidth}x${itemHeight}:${d}`, ...draw, "format=rgba", `rotate=${ang}:c=none:ow=rotw(${ang}):oh=roth(${ang}):bilinear=1`].join(",");
+  const post = [brightness !== 1 ? `colorlevels=romax=${brightness}:gomax=${brightness}:bomax=${brightness}` : "", extra, "format=yuv420p"].filter(Boolean).join(",");
+  return `color=c=${background}:s=${width}x${height}:${d}[bg];${item}[it];[bg][it]overlay=x=${cx}-w/2:y=${cy}-h/2:shortest=1,${post}[out0]`;
+}
+
+/** Render a tabletop scene to a JPG (or PNG) still. */
+export function writeTabletopImage(file: string, opts: TabletopOptions = {}): string {
+  const res = spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", tabletopGraph(opts), "-frames:v", "1", "-q:v", "2", file], { encoding: "utf8" });
+  if (res.status !== 0) throw new Error(`ffmpeg failed to write tabletop image: ${res.stderr}`);
+  return file;
 }

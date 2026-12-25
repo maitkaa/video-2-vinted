@@ -30,9 +30,11 @@ export class MockProvider implements VisionProvider {
       parseInt(createHash("sha1").update(input.itemKey ?? input.images.map((i) => i.path).join("|")).digest("hex").slice(0, 8), 16);
     const entry = CATALOG[seed % CATALOG.length]!;
     const condition = CONDITIONS[seed % CONDITIONS.length]!;
-    const sharp = input.images.map((i) => i.sharpness ?? 0);
+    const photos = input.images.filter((i) => i.role !== "label");
+    const labels = input.images.length - photos.length;
+    const sharp = photos.map((i) => i.sharpness ?? 0);
     const meanSharp = sharp.length ? sharp.reduce((a, b) => a + b, 0) / sharp.length : 0;
-    const confidence = Math.min(0.95, 0.45 + Math.log10(1 + meanSharp) / 10 + Math.min(input.images.length, 5) * 0.03);
+    const confidence = Math.min(0.95, 0.45 + Math.log10(1 + meanSharp) / 10 + Math.min(photos.length, 5) * 0.03 + (labels ? 0.05 : 0));
     const factor = condition.startsWith("new") ? 1.4 : condition === "satisfactory" ? 0.6 : 1;
     const rec = entry.base * factor;
     const currency = input.hints?.currency ?? "EUR";
@@ -44,7 +46,7 @@ export class MockProvider implements VisionProvider {
           `${entry.title}.\n\n` +
           `Condition: ${condition.replace(/_/g, " ")}. ${flaws.length ? flaws.join(". ") + "." : "No visible flaws."}\n` +
           `${entry.size ? `Size: ${entry.size}. ` : ""}Colour: ${entry.colors.join(", ")}. Material: ${entry.materials.join(", ")}.\n\n` +
-          `Photographed from ${input.images.length} angle(s). Smoke-free home, fast shipping.`,
+          `Photographed from ${photos.length} angle(s). Smoke-free home, fast shipping.`,
         brand: entry.brand,
         category: entry.category,
         size: entry.size,
@@ -56,6 +58,16 @@ export class MockProvider implements VisionProvider {
         priceReasoning: `Mock estimate: typical resale value for ${entry.brand ?? "unbranded"} items in ${condition.replace(/_/g, " ")} condition.`,
         confidence,
         language: input.hints?.language ?? "en",
+        // Deterministic stand-in for OCR: only "reads" labels when label crops were provided.
+        labelInfo: labels
+          ? {
+              text: [entry.brand, entry.size ? `Size ${entry.size}` : null, entry.materials.map((m) => `100% ${m}`)[0]].filter(Boolean).join(" · "),
+              brand: entry.brand,
+              size: entry.size,
+              materials: [...entry.materials],
+              barcode: null,
+            }
+          : null,
       },
       input.hints,
     );

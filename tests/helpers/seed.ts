@@ -26,7 +26,7 @@ export async function seedSession(store: WorkspaceStore, { itemCount = 3, withDr
     const frames = [0.5, 1.0, 1.5].map((dt, j) => {
       const filename = `frame-${i}-${j}.jpg`;
       writeTestJpg(path.join(framesDir, filename), COLORS[(i + j) % COLORS.length]);
-      return { id: `f-${i}-${j}`, filename, timestampSec: start + dt, sharpness: 900 - j * 100, selected: true, order: j };
+      return { id: `f-${i}-${j}`, filename, timestampSec: start + dt, sharpness: 900 - j * 100, selected: true, order: j, role: "photo" as const };
     });
     items.push({
       id: `it-${i}`,

@@ -6,13 +6,15 @@ import { Command, InvalidArgumentError, Option } from "commander";
 import { WorkspaceStore, summarizeSession } from "../store/store.js";
 import { effectiveListing, selectApprovedItems } from "../store/operations.js";
 import { ingestVideo } from "../pipeline/ingest.js";
+import { ingestBatch } from "../pipeline/batch.js";
+import { reextractSession } from "../pipeline/reextract.js";
 import { analyzeSession, AnalyzeScopeSchema } from "../providers/analyze.js";
 import { createProvider, PROVIDER_NAMES } from "../providers/factory.js";
 import { ExportAdapter } from "../listers/export.js";
 import { VINTED_LIST_MODES, VintedPlaywrightLister, loginInteractive, type ConfirmFn, type VintedListMode } from "../listers/vinted.js";
 import { runLister } from "../listers/run.js";
 import { startServer } from "../server/index.js";
-import { normalizeDomain, type ExtractOptionsInput, type ProviderHints } from "../types/index.js";
+import { ExtractOptionsOverridesSchema, normalizeDomain, type ExtractOptionsOverrides, type ProviderHints } from "../types/index.js";
 import { AppError, errorMessage } from "../util/errors.js";
 import { VERSION } from "../version.js";
 
@@ -62,39 +64,124 @@ async function ask(question: string): Promise<string> {
 
 const providerOption = () => new Option("-p, --provider <name>", "vision provider").choices([...PROVIDER_NAMES]);
 
-program
-  .command("ingest")
-  .description("Extract items + sharpest frames from a video into a new session")
-  .argument("<video>", "path to the video file")
-  .option("-n, --name <name>", "session name")
-  .option("--min-stable-sec <sec>", "minimum still time per item (default 1.5)", num("min-stable-sec"))
-  .option("--motion-threshold <0..1>", "frame-difference threshold for 'still' (default 0.06)", num("motion-threshold"))
-  .option("--max-frames <n>", "sharpest frames kept per item (default 4)", num("max-frames"))
-  .option("--sample-fps <fps>", "motion analysis sampling rate (default 4)", num("sample-fps"))
-  .option("--no-merge-similar", "don't merge adjacent segments that look identical")
+/** Extraction flags shared by `ingest` and `reextract`. */
+function addExtractOptions(cmd: Command, { reenable = false } = {}): Command {
+  cmd
+    .option("--min-stable-sec <sec>", "minimum still time per item (default 1.5)", num("min-stable-sec"))
+    .option("--motion-threshold <0..1>", "frame-difference threshold for 'still' (default 0.06)", num("motion-threshold"))
+    .option("--max-frames <n>", "sharpest frames kept per item (default 4)", num("max-frames"))
+    .option("--sample-fps <fps>", "motion analysis sampling rate (default 4)", num("sample-fps"))
+    .option("--crop-margin <0..1>", "margin around the detected item when cropping (default 0.08)", num("crop-margin"))
+    .option("--max-straighten-deg <deg>", "largest straightening correction (default 15)", num("max-straighten-deg"))
+    .option("--max-label-crops <n>", "label/tag crops kept per item (default 2)", num("max-label-crops"));
+  if (reenable) {
+    cmd
+      .option("--merge-similar", "merge adjacent segments that look identical")
+      .option("--crop", "auto-crop frames to the detected item")
+      .option("--straighten", "straighten slightly rotated items")
+      .option("--normalize", "normalize exposure / white balance / contrast")
+      .option("--label-crops", "save zoomed label/tag crops for OCR");
+  }
+  return cmd
+    .option("--no-merge-similar", "don't merge adjacent segments that look identical")
+    .option("--no-crop", "don't auto-crop frames to the detected item")
+    .option("--no-straighten", "don't straighten rotated items")
+    .option("--no-normalize", "don't normalize exposure / white balance / contrast")
+    .option("--no-label-crops", "don't create zoomed label/tag crops");
+}
+
+/** Only the extraction options the user actually passed on the command line. */
+function extractOverrides(cmd: Command): ExtractOptionsOverrides {
+  const o = cmd.opts();
+  const keys = ["minStableSec", "motionThreshold", "maxFrames", "sampleFps", "cropMargin", "maxStraightenDeg", "maxLabelCrops", "mergeSimilar", "crop", "straighten", "normalize", "labelCrops"] as const;
+  const out: Record<string, unknown> = {};
+  for (const k of keys) if (cmd.getOptionValueSource(k) === "cli" && o[k] !== undefined) out[k] = o[k];
+  return ExtractOptionsOverridesSchema.parse(out);
+}
+
+addExtractOptions(
+  program
+    .command("ingest")
+    .description("Extract items + sharpest frames from one or more videos (several videos → one batch, one session per video)")
+    .argument("<videos...>", "path(s) to the video file(s)")
+    .option("-n, --name <name>", "session name (or batch name when ingesting several videos)")
+    .option("--batch [name]", "group the videos in a batch (implied for more than one video)"),
+)
   .option("-a, --analyze", "run the vision provider right after extraction")
   .addOption(providerOption())
   .option("--language <code>", "listing language, e.g. en, lt, fr")
   .option("--currency <code>", "price currency, e.g. EUR")
   .option("--domain <url>", "Vinted domain (used for language/currency defaults)")
-  .action(async (video: string, o) => {
+  .action(async (videos: string[], o, cmd: Command) => {
     const s = store();
-    const options: ExtractOptionsInput = {
-      ...(o.minStableSec !== undefined && { minStableSec: o.minStableSec }),
-      ...(o.motionThreshold !== undefined && { motionThreshold: o.motionThreshold }),
-      ...(o.maxFrames !== undefined && { maxFrames: o.maxFrames }),
-      ...(o.sampleFps !== undefined && { sampleFps: o.sampleFps }),
-      mergeSimilar: o.mergeSimilar,
-    };
+    const options = extractOverrides(cmd);
     const provider = o.analyze ? createProvider(o.provider) : null;
-    let session = await ingestVideo(s, { videoPath: video, name: o.name, options, onProgress: (m) => console.log(`  ${m}`) });
-    console.log(`✔ Session ${session.id}: ${session.items.length} item(s) detected`);
-    if (provider) {
-      const out = await analyzeSession(s, session.id, provider, { hints: hintsFrom(o) }, (m) => console.log(`  ${m}`));
-      session = out.session;
+    const analyze = async (sessionId: string) => {
+      if (!provider) return;
+      const out = await analyzeSession(s, sessionId, provider, { hints: hintsFrom(o) }, (m) => console.log(`  ${m}`));
       console.log(`✔ Analyzed ${out.analyzed.length} item(s) with ${provider.name}:${provider.model}${out.failed.length ? `, ${out.failed.length} failed` : ""}`);
+    };
+    if (videos.length === 1 && o.batch === undefined) {
+      const session = await ingestVideo(s, { videoPath: videos[0]!, name: o.name, options, onProgress: (m) => console.log(`  ${m}`) });
+      const labels = session.items.reduce((n, it) => n + it.frames.filter((f) => f.role === "label").length, 0);
+      console.log(`✔ Session ${session.id}: ${session.items.length} item(s) detected${labels ? `, ${labels} label crop(s)` : ""}`);
+      await analyze(session.id);
+    } else {
+      const batchName = typeof o.batch === "string" ? o.batch : o.name;
+      const batch = await ingestBatch(
+        s,
+        { videos: videos.map((v) => ({ videoPath: v })), name: batchName, options },
+        { onProgress: (m) => console.log(`  ${m}`), afterSession: (session) => analyze(session.id) },
+      );
+      console.log(`✔ Batch ${batch.id} (${batch.name}):`);
+      for (const e of batch.entries) console.log(`  ${e.status === "done" ? "✔" : "✖"} ${e.originalName} → ${e.status === "done" ? `${e.sessionId}, ${e.itemCount} item(s)` : e.error}`);
+      if (batch.entries.some((e) => e.status === "failed")) process.exitCode = 1;
     }
     console.log(`Next: video-2-vinted review   (open the review UI)`);
+  });
+
+addExtractOptions(
+  program
+    .command("reextract")
+    .description("Re-run extraction for a session (or single items) with changed options, preserving review work")
+    .option("-s, --session <id>", "session id (default: latest)")
+    .option("--items <ids>", "only re-pick/re-process photos of these items (comma-separated ids)", list)
+    .option("--force", "allow removing unmatched items that hold review work (drafts, edits, rejections)"),
+  { reenable: true },
+)
+  .option("--json", "print the outcome as JSON")
+  .action(async (o, cmd: Command) => {
+    const s = store();
+    const id = await s.resolveSessionId(o.session);
+    const options = extractOverrides(cmd);
+    const out = await reextractSession(s, id, { options, itemIds: o.items, force: !!o.force }, (m) => console.log(`  ${m}`));
+    if (o.json) return console.log(JSON.stringify({ mode: out.mode, updated: out.updated, added: out.added, removed: out.removed, frozen: out.frozen, options: out.options }, null, 2));
+    console.log(
+      `✔ Re-extracted ${id} (${out.mode}): ${out.updated.length} updated, ${out.added.length} added, ${out.removed.length} removed, ${out.frozen.length} kept as-is (approved/listed/exported)`,
+    );
+  });
+
+program
+  .command("batches")
+  .description("List batches, or show the per-video status of one batch")
+  .argument("[batchId]", "batch id")
+  .option("--json", "print JSON")
+  .action(async (batchIdArg: string | undefined, o) => {
+    const s = store();
+    if (!batchIdArg) {
+      const batches = await s.listBatches();
+      if (o.json) return console.log(JSON.stringify(batches, null, 2));
+      if (!batches.length) return console.log("No batches yet. Ingest several videos at once: video-2-vinted ingest a.mp4 b.mp4");
+      for (const b of batches) {
+        const done = b.entries.filter((e) => e.status === "done").length;
+        console.log(`${b.id}  ${b.name.padEnd(24).slice(0, 24)}  ${b.status.padEnd(7)}  ${done}/${b.entries.length} videos ok`);
+      }
+      return;
+    }
+    const b = await s.getBatch(batchIdArg);
+    if (o.json) return console.log(JSON.stringify(b, null, 2));
+    console.log(`${b.id} — ${b.name} (${b.status})`);
+    for (const e of b.entries) console.log(`  ${e.status.padEnd(7)}  ${e.originalName}  ${e.status === "done" ? `${e.sessionId} · ${e.itemCount} item(s)` : (e.error ?? "")}`);
   });
 
 program
@@ -267,7 +354,7 @@ program
       const price = item.draft || Object.keys(item.edits).length ? effectiveListing(item)?.proposedPrice : null;
       console.log(
         `  #${String(item.index + 1).padStart(2)}  ${item.id}  ${item.status.padEnd(8)}  ${item.startSec.toFixed(1)}–${item.endSec.toFixed(1)}s  ` +
-          `${item.frames.filter((f) => f.selected).length}/${item.frames.length} photos  ${price ? `${price.recommended} ${price.currency}  ` : ""}${title}`,
+          `${item.frames.filter((f) => f.selected).length}/${item.frames.filter((f) => f.role === "photo").length} photos${item.frames.some((f) => f.role === "label") ? ` +${item.frames.filter((f) => f.role === "label").length} label` : ""}  ${price ? `${price.recommended} ${price.currency}  ` : ""}${title}`,
       );
     }
   });

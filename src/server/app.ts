@@ -6,7 +6,7 @@ import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
-import { ExtractOptionsSchema, ProviderHintsSchema, type Item, type ListerResult, type Session } from "../types/index.js";
+import { ExtractOptionsSchema, ProviderHintsSchema, type Batch, type Item, type ListerResult, type Session } from "../types/index.js";
 import {
   ItemPatchSchema,
   MergeSchema,
@@ -18,8 +18,10 @@ import {
   selectApprovedItems,
   splitItem,
 } from "../store/operations.js";
-import type { WorkspaceStore } from "../store/store.js";
+import { summarizeSession, type WorkspaceStore } from "../store/store.js";
 import { ingestVideo } from "../pipeline/ingest.js";
+import { createBatch, runBatch } from "../pipeline/batch.js";
+import { ReextractRequestSchema, reextractSession } from "../pipeline/reextract.js";
 import { AnalyzeRequestSchema, analyzeSession } from "../providers/analyze.js";
 import { PROVIDER_NAMES, createProvider, resolveProviderName } from "../providers/factory.js";
 import { ExportAdapter } from "../listers/export.js";
@@ -98,6 +100,17 @@ const IngestJsonSchema = z.object({
   hints: ProviderHintsSchema.default({}),
 });
 
+const BatchJsonSchema = z.object({
+  paths: z.array(z.string().min(1)).min(1),
+  name: z.string().optional(),
+  options: ExtractOptionsSchema.partial().default({}),
+  analyze: z.boolean().default(false),
+  provider: z.string().optional(),
+  hints: ProviderHintsSchema.default({}),
+  /** Wait for the whole batch before responding (default: respond 202 at once and poll GET /api/batches/:id). */
+  wait: z.boolean().default(false),
+});
+
 const ListRequestSchema = z.object({
   mode: z.enum(VINTED_LIST_MODES).default("dry-run"),
   domain: z.string().optional(),
@@ -134,6 +147,7 @@ export function createApp(opts: AppOptions): Hono {
   const log = opts.log ?? (() => undefined);
   const uiDir = opts.uiDir === undefined ? findUiDir() : opts.uiDir;
   const jobs = new Map<string, ListJob>();
+  const reextracting = new Set<string>();
   const makeLister =
     opts.listerFactory ?? ((mode: VintedListMode, domain: string | undefined) => new VintedPlaywrightLister({ mode, domain }));
 
@@ -236,6 +250,91 @@ export function createApp(opts: AppOptions): Hono {
       analysis = { analyzed: outcome.analyzed.length, failed: outcome.failed };
     }
     return c.json({ session: serializeSession(session), analysis }, 201);
+  });
+
+  app.post("/api/sessions/:id/reextract", async (c) => {
+    const id = c.req.param("id");
+    await store.get(id);
+    const req = ReextractRequestSchema.parse(await jsonBody(c));
+    if (reextracting.has(id)) throw new AppError("A re-extraction is already running for this session", 409, "busy");
+    reextracting.add(id);
+    try {
+      const out = await reextractSession(store, id, req, log);
+      return c.json({ session: serializeSession(out.session), mode: out.mode, updated: out.updated, added: out.added, removed: out.removed, frozen: out.frozen, options: out.options });
+    } finally {
+      reextracting.delete(id);
+    }
+  });
+
+  const batchView = async (batch: Batch) => {
+    const sessions = [];
+    for (const e of batch.entries) {
+      if (e.status !== "done") continue;
+      try {
+        sessions.push(summarizeSession(await store.get(e.sessionId)));
+      } catch {
+        // session deleted since
+      }
+    }
+    return { batch, sessions };
+  };
+
+  app.get("/api/batches", async (c) => c.json({ batches: await store.listBatches() }));
+
+  app.get("/api/batches/:batchId", async (c) => c.json(await batchView(await store.getBatch(c.req.param("batchId")))));
+
+  /** Multi-video ingest: one session per video, grouped in a batch. Multipart (`video` × n and/or `path` × n) or JSON `{ paths }`. */
+  app.post("/api/batches", async (c) => {
+    const contentType = c.req.header("content-type") ?? "";
+    let input: Omit<z.infer<typeof BatchJsonSchema>, "paths">;
+    const videos: Array<{ videoPath: string; originalName?: string; sessionId?: string; uploaded?: boolean }> = [];
+    const written: string[] = [];
+    try {
+      if (contentType.includes("multipart/form-data")) {
+        const form = await c.req.raw.formData();
+        input = BatchJsonSchema.omit({ paths: true }).parse({
+          name: (form.get("name") as string | null) || undefined,
+          options: formJson(form.get("options")) ?? {},
+          analyze: form.get("analyze") === "true",
+          provider: (form.get("provider") as string | null) || undefined,
+          hints: formJson(form.get("hints")) ?? {},
+          wait: form.get("wait") === "true",
+        });
+        for (const value of form.getAll("video")) {
+          if (typeof value === "string") continue;
+          const sid = newSessionId();
+          const ext = (path.extname(value.name) || ".mp4").toLowerCase().replace(/[^.\w]/g, "");
+          const dir = store.sessionDir(sid);
+          await mkdir(dir, { recursive: true });
+          written.push(dir);
+          const videoPath = path.join(dir, `source${ext}`);
+          await pipeline(Readable.fromWeb(value.stream() as import("node:stream/web").ReadableStream), createWriteStream(videoPath));
+          videos.push({ videoPath, originalName: value.name, sessionId: sid, uploaded: true });
+        }
+        for (const value of form.getAll("path")) {
+          if (typeof value !== "string") continue;
+          for (const p of value.split(/\r?\n/).map((x) => x.trim()).filter(Boolean)) videos.push({ videoPath: p });
+        }
+      } else {
+        const parsed = BatchJsonSchema.parse(await jsonBody(c));
+        input = parsed;
+        videos.push(...parsed.paths.map((p) => ({ videoPath: p })));
+      }
+      if (videos.length === 0) throw new AppError('Provide one or more "video" files or "path" values');
+      if (videos.length > 50) throw new AppError("At most 50 videos per batch");
+    } catch (err) {
+      await Promise.all(written.map((d) => rm(d, { recursive: true, force: true })));
+      throw err;
+    }
+    const provider = input.analyze ? createProvider(input.provider, { env }) : null;
+    const batch = await createBatch(store, { videos, name: input.name, options: input.options });
+    const done = runBatch(store, batch.id, {
+      onProgress: log,
+      afterSession: provider ? (s) => analyzeSession(store, s.id, provider, { scope: "pending", hints: input.hints }, log) : undefined,
+    });
+    if (input.wait) return c.json(await batchView(await done), 201);
+    done.catch((err) => log(`Batch ${batch.id} failed: ${errorMessage(err)}`));
+    return c.json(await batchView(batch), 202);
   });
 
   app.post("/api/sessions/:id/analyze", async (c) => {

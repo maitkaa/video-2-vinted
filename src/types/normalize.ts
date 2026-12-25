@@ -3,6 +3,7 @@ import {
   ListingDraftSchema,
   VINTED_LIMITS,
   type Condition,
+  type LabelInfo,
   type ListingDraft,
   type ListingEdits,
   type Price,
@@ -129,6 +130,22 @@ function clamp01(value: unknown, fallback = 0.5): number {
   return Math.min(1, Math.max(0, f));
 }
 
+/** Normalize label/tag OCR findings; returns null when nothing useful was read. */
+export function normalizeLabelInfo(raw: unknown): LabelInfo | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const text = typeof obj.text === "string" ? clampText(obj.text, 500) || null : null;
+  const barcodeRaw = typeof obj.barcode === "string" || typeof obj.barcode === "number" ? String(obj.barcode).replace(/[^\dA-Za-z-]/g, "") : "";
+  const info: LabelInfo = {
+    text,
+    brand: nullableText(obj.brand, 80),
+    size: nullableText(obj.size, 40),
+    materials: normalizeList(obj.materials ?? obj.material ?? obj.composition),
+    barcode: barcodeRaw ? barcodeRaw.slice(0, 40) : null,
+  };
+  return info.text || info.brand || info.size || info.materials.length || info.barcode ? info : null;
+}
+
 /**
  * Turn arbitrary (possibly messy) provider JSON into a strict, validated `ListingDraft`.
  * Enforces Vinted constraints in code: title/description length, condition enum,
@@ -155,6 +172,7 @@ export function normalizeDraft(raw: unknown, hints: ProviderHints = {}): Listing
       typeof obj.language === "string" && /^[a-z]{2}(-[A-Za-z]{2})?$/.test(obj.language.trim())
         ? obj.language.trim()
         : (hints.language ?? "en"),
+    labelInfo: normalizeLabelInfo(obj.labelInfo ?? obj.label_info ?? obj.label),
   };
   return ListingDraftSchema.parse(draft);
 }

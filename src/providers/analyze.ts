@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { ProviderHintsSchema, localeForDomain, type Item, type ProviderHints, type Session } from "../types/index.js";
 import type { WorkspaceStore } from "../store/store.js";
-import { selectedFrames } from "../store/operations.js";
+import { orderedFrames, selectedFrames } from "../store/operations.js";
 import { errorMessage } from "../util/errors.js";
 import { mapLimit, nowIso } from "../util/misc.js";
 import type { VisionProvider } from "./types.js";
@@ -65,7 +65,9 @@ export async function analyzeSession(
   const failed: AnalyzeOutcome["failed"] = [];
 
   await mapLimit(targets, req.concurrency, async (item) => {
-    const frames = selectedFrames(item);
+    const frames = selectedFrames(item).filter((f) => f.role !== "label");
+    // Label/tag crops always go along as OCR aids (after the photos), selected as listing photos or not.
+    const labels = orderedFrames(item).filter((f) => f.role === "label");
     let update: (it: Item) => void;
     if (frames.length === 0) {
       failed.push({ itemId: item.id, error: "no selected frames" });
@@ -73,7 +75,12 @@ export async function analyzeSession(
     } else {
       try {
         const draft = await provider.analyze({
-          images: frames.map((f) => ({ path: store.framePath(sessionId, f.filename), timestampSec: f.timestampSec, sharpness: f.sharpness })),
+          images: [...frames, ...labels].map((f) => ({
+            path: store.framePath(sessionId, f.filename),
+            timestampSec: f.timestampSec,
+            sharpness: f.sharpness,
+            role: f.role,
+          })),
           hints,
           itemKey: item.id,
           itemIndex: item.index,

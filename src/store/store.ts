@@ -2,7 +2,7 @@ import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promise
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
-import { REVIEW_STATUSES, SessionSchema, type Session, type SessionSummary, type ReviewStatus, type LogEntry } from "../types/index.js";
+import { BatchSchema, REVIEW_STATUSES, SessionSchema, type Batch, type Session, type SessionSummary, type ReviewStatus, type LogEntry } from "../types/index.js";
 import { NotFoundError, AppError } from "../util/errors.js";
 import { nowIso } from "../util/misc.js";
 
@@ -34,6 +34,7 @@ const SESSION_ID_RE = /^[\w-]{1,80}$/;
  *   <dataDir>/sessions/<sessionId>/session.json   – structured session state
  *   <dataDir>/sessions/<sessionId>/frames/*.jpg   – extracted candidate frames
  *   <dataDir>/sessions/<sessionId>/source.<ext>   – uploaded videos (path ingests are referenced in place)
+ *   <dataDir>/batches/<batchId>.json              – multi-video batch records (one session per video)
  */
 export class WorkspaceStore {
   readonly dataDir: string;
@@ -59,6 +60,15 @@ export class WorkspaceStore {
   framePath(id: string, filename: string): string {
     if (!/^[\w.-]+\.jpg$/.test(filename) || filename.includes("..")) throw new AppError(`Invalid frame filename: ${filename}`);
     return path.join(this.framesDir(id), filename);
+  }
+
+  get batchesDir(): string {
+    return path.join(this.dataDir, "batches");
+  }
+
+  private batchFile(id: string): string {
+    if (!SESSION_ID_RE.test(id)) throw new AppError(`Invalid batch id: ${id}`);
+    return path.join(this.batchesDir, `${id}.json`);
   }
 
   private sessionFile(id: string): string {
@@ -148,6 +158,53 @@ export class WorkspaceStore {
     return latest.id;
   }
 
+  async createBatch(batch: Batch): Promise<Batch> {
+    if (existsSync(this.batchFile(batch.id))) throw new AppError(`Batch already exists: ${batch.id}`, 409, "conflict");
+    return this.withLock(`batch:${batch.id}`, () => this.saveBatch(batch));
+  }
+
+  async getBatch(id: string): Promise<Batch> {
+    let raw: string;
+    try {
+      raw = await readFile(this.batchFile(id), "utf8");
+    } catch {
+      throw new NotFoundError(`Batch not found: ${id}`);
+    }
+    return BatchSchema.parse(JSON.parse(raw));
+  }
+
+  private async saveBatch(batch: Batch): Promise<Batch> {
+    const valid = BatchSchema.parse({ ...batch, updatedAt: nowIso() });
+    await writeJsonAtomic(this.batchFile(valid.id), valid);
+    return valid;
+  }
+
+  async updateBatch(id: string, fn: (batch: Batch) => Batch | void | Promise<Batch | void>): Promise<Batch> {
+    return this.withLock(`batch:${id}`, async () => {
+      const batch = await this.getBatch(id);
+      return this.saveBatch((await fn(batch)) ?? batch);
+    });
+  }
+
+  async listBatches(): Promise<Batch[]> {
+    let entries: string[] = [];
+    try {
+      entries = await readdir(this.batchesDir);
+    } catch {
+      return [];
+    }
+    const batches: Batch[] = [];
+    for (const f of entries) {
+      if (!f.endsWith(".json")) continue;
+      try {
+        batches.push(await this.getBatch(f.slice(0, -5)));
+      } catch {
+        // skip unreadable batch records
+      }
+    }
+    return batches.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
   private async withLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.locks.get(id) ?? Promise.resolve();
     const run = prev.then(fn, fn);
@@ -173,5 +230,6 @@ export function summarizeSession(s: Session): SessionSummary {
     durationSec: s.video.durationSec,
     itemCount: s.items.length,
     counts,
+    batchId: s.batchId ?? null,
   };
 }

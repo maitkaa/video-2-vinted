@@ -1,6 +1,6 @@
 import { normalizeDraft, type ListingDraft } from "../types/index.js";
 import { postJson } from "./http.js";
-import { SYSTEM_PROMPT, buildUserPrompt, encodeImages, extractJson } from "./prompt.js";
+import { SYSTEM_PROMPT, buildUserPrompt, encodeImages, extractJson, labelCount } from "./prompt.js";
 import { ProviderError, type FetchLike, type VisionInput, type VisionProvider } from "./types.js";
 
 export interface OpenAIConfig {
@@ -41,7 +41,7 @@ export class OpenAIProvider implements VisionProvider {
           {
             role: "user",
             content: [
-              { type: "text", text: buildUserPrompt(input.hints, images.length) },
+              { type: "text", text: buildUserPrompt(input.hints, images.length, labelCount(input.images)) },
               ...images.map((img) => ({ type: "image_url", image_url: { url: `data:${img.mime};base64,${img.base64}`, detail: "auto" } })),
             ],
           },

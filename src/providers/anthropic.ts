@@ -1,6 +1,6 @@
 import { normalizeDraft, type ListingDraft } from "../types/index.js";
 import { postJson } from "./http.js";
-import { SYSTEM_PROMPT, buildUserPrompt, encodeImages, extractJson } from "./prompt.js";
+import { SYSTEM_PROMPT, buildUserPrompt, encodeImages, extractJson, labelCount } from "./prompt.js";
 import { ProviderError, type FetchLike, type VisionInput, type VisionProvider } from "./types.js";
 
 export interface AnthropicConfig {
@@ -42,7 +42,7 @@ export class AnthropicProvider implements VisionProvider {
             role: "user",
             content: [
               ...images.map((img) => ({ type: "image", source: { type: "base64", media_type: img.mime, data: img.base64 } })),
-              { type: "text", text: buildUserPrompt(input.hints, images.length) },
+              { type: "text", text: buildUserPrompt(input.hints, images.length, labelCount(input.images)) },
             ],
           },
         ],

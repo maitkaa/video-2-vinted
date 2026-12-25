@@ -1,6 +1,6 @@
 import { normalizeDraft, type ListingDraft } from "../types/index.js";
 import { postJson } from "./http.js";
-import { SYSTEM_PROMPT, buildUserPrompt, encodeImages, extractJson } from "./prompt.js";
+import { SYSTEM_PROMPT, buildUserPrompt, encodeImages, extractJson, labelCount } from "./prompt.js";
 import { ProviderError, type FetchLike, type VisionInput, type VisionProvider } from "./types.js";
 
 export interface OllamaConfig {
@@ -39,7 +39,7 @@ export class OllamaProvider implements VisionProvider {
         options: { temperature: 0.2 },
         messages: [
           { role: "system", content: SYSTEM_PROMPT },
-          { role: "user", content: buildUserPrompt(input.hints, images.length), images: images.map((i) => i.base64) },
+          { role: "user", content: buildUserPrompt(input.hints, images.length, labelCount(input.images)), images: images.map((i) => i.base64) },
         ],
       },
     });

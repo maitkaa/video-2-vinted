@@ -42,6 +42,16 @@ export type Price = z.infer<typeof PriceSchema>;
 
 const stringList = z.array(z.string().min(1).max(80)).max(20);
 
+/** OCR-style findings read from clothing labels / tags / barcodes. Optional for backward compatibility. */
+export const LabelInfoSchema = z.object({
+  text: z.string().max(500).nullable().default(null),
+  brand: z.string().max(80).nullable().default(null),
+  size: z.string().max(40).nullable().default(null),
+  materials: stringList.default([]),
+  barcode: z.string().max(40).nullable().default(null),
+});
+export type LabelInfo = z.infer<typeof LabelInfoSchema>;
+
 /** Strict, validated Vinted listing draft. Produced by `normalizeDraft()` from any provider output. */
 export const ListingDraftSchema = z.object({
   title: z.string().trim().min(1).max(VINTED_LIMITS.titleMaxLength),
@@ -57,6 +67,8 @@ export const ListingDraftSchema = z.object({
   priceReasoning: z.string().max(1000),
   confidence: z.number().min(0).max(1),
   language: z.string().min(2).max(10),
+  /** What the model read from zoomed label/tag crops (null if none were provided or nothing was readable). */
+  labelInfo: LabelInfoSchema.nullable().default(null),
 });
 export type ListingDraft = z.infer<typeof ListingDraftSchema>;
 
