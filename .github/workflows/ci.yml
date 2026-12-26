@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Node ${{ matrix.node }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # Node 20 is not in the matrix: hono, @hono/node-server, commander and vitest 5 require Node >= 22.12
+        # (and Node 20 reached end-of-life in April 2026).
+        node: [22, 24]
+    env:
+      # Tests never call AI providers or Vinted: the offline mock provider is the default and no keys are set.
+      VIDEO_2_VINTED_PROVIDER: mock
+      CI: "true"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -version | head -n 1
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          # Same major as the one that wrote pnpm-lock.yaml (lockfileVersion 9.0). Pinned here rather than via
+          # package.json "packageManager", because pnpm 12 would then record itself in the lockfile.
+          version: 12.3.4
+
+      - name: Set up Node ${{ matrix.node }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Test
+        # The headless-Chrome tests use the runner's preinstalled Google Chrome against local mock forms only.
+        run: pnpm test
+
+      - name: Build
+        run: pnpm build
+
+      - name: CLI smoke test
+        run: node dist/cli/index.js --version
