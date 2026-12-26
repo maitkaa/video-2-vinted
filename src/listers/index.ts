@@ -4,3 +4,6 @@ export * from "./browser.js";
 export * from "./export.js";
 export * from "./vinted.js";
 export * from "./run.js";
+export * from "./selectors.js";
+export * from "./preview.js";
+export * from "./fixture-form.js";

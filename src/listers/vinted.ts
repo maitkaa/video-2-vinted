@@ -1,12 +1,25 @@
 import { mkdir } from "node:fs/promises";
 import type { BrowserContext, Page } from "playwright-core";
-import { normalizeDomain, type Item, type ListerResult } from "../types/index.js";
+import { normalizeDomain, type FieldFill, type Item, type ListerResult } from "../types/index.js";
 import { assertApproved } from "../store/operations.js";
 import { AppError, errorMessage } from "../util/errors.js";
 import { nowIso } from "../util/misc.js";
 import { defaultProfileDir, detectBrowser } from "./browser.js";
 import { buildListingPlan, type ListingPlan } from "./plan.js";
 import type { ListContext, ListingAdapter } from "./types.js";
+import {
+  CAPTCHA_HINTS,
+  FORM_FIELDS,
+  LOGIN_HINTS,
+  OPTION_SELECTORS,
+  describeCandidates,
+  fieldSelectors,
+  isPublishButtonText,
+  resolveSelector,
+  saveDraftSelectors,
+  type DropdownField,
+  type TextField,
+} from "./selectors.js";
 
 export const VINTED_LIST_MODES = ["dry-run", "assisted", "draft"] as const;
 export type VintedListMode = (typeof VINTED_LIST_MODES)[number];
@@ -26,103 +39,141 @@ export interface VintedListerOptions {
   launch?: (opts: { profileDir: string; executablePath: string }) => Promise<BrowserContext>;
 }
 
-/** Resilient selector sets for Vinted's upload form (Vinted changes markup; first match wins). */
-export const SELECTORS = {
-  photoInput: ['input[type="file"][accept*="image"]', 'input[type="file"]'],
-  title: ['[data-testid="title--input"]', 'input[name="title"]', "#title", 'input[id*="title" i]'],
-  description: ['[data-testid="description--input"]', 'textarea[name="description"]', "#description", "textarea"],
-  price: ['[data-testid="price-input--input"]', 'input[name="price"]', "#price", 'input[id*="price" i]'],
-  brand: ['[data-testid="brand-select-dropdown-input"]', 'input[name="brand"]', "#brand", 'input[id*="brand" i]'],
-  category: ['[data-testid="catalog-select-dropdown-input"]', 'input[name="category"]', "#category", 'input[id*="catalog" i]'],
-  size: ['[data-testid="size-select-dropdown-input"]', 'input[name="size"]', "#size", 'input[id*="size" i]'],
-  condition: ['[data-testid="condition-select-dropdown-input"]', 'input[name="status"]', "#status", 'input[id*="condition" i]'],
-  option: ['[role="option"]', '[data-testid*="dropdown-row"]', "li"],
-  saveDraft: ['[data-testid="upload-form-save-draft-button"]', 'button:has-text("Save draft")', 'button:has-text("draft")'],
-  loginHints: ['[data-testid="header--login-button"]', 'a[href*="/member/login"]', 'a[href*="member/signup"]'],
-} as const;
-
-async function firstVisible(page: Page, selectors: readonly string[], timeout = 3000, state: "visible" | "attached" = "visible") {
-  for (const sel of selectors) {
-    const loc = page.locator(sel).first();
-    try {
-      await loc.waitFor({ state, timeout });
-      return loc;
-    } catch {
-      // try next selector
-    }
-  }
-  return null;
+/** Outcome of filling one Vinted form: per-field report plus human-readable notes for manual completion. */
+export interface FillReport {
+  fields: FieldFill[];
+  notes: string[];
+  /** A CAPTCHA / bot check was showing: nothing was filled (the tool never bypasses these). */
+  captcha: boolean;
+  loggedOut: boolean;
 }
 
-async function fillField(page: Page, name: string, selectors: readonly string[], value: string, notes: string[]): Promise<boolean> {
-  const loc = await firstVisible(page, selectors);
-  if (!loc) {
-    notes.push(`Could not find the ${name} field — please fill it manually: ${value.slice(0, 80)}`);
-    return false;
-  }
-  await loc.fill(value);
-  return true;
-}
+const short = (v: string) => (v.length > 80 ? `${v.slice(0, 77)}…` : v);
 
-/** Best-effort dropdown: open it, type the value if it is searchable, click the first matching option. */
-async function pickDropdown(page: Page, name: string, selectors: readonly string[], value: string | null, notes: string[]): Promise<boolean> {
-  if (!value) return false;
-  const trigger = await firstVisible(page, selectors, 2000);
-  if (!trigger) {
-    notes.push(`${name}: dropdown not found — pick "${value}" manually`);
-    return false;
+async function fillText(page: Page, field: TextField, value: string, report: FillReport): Promise<void> {
+  const candidates = fieldSelectors(field);
+  const hit = await resolveSelector(page, candidates);
+  if (!hit) {
+    report.fields.push({ field, status: "missing", strategy: null, selector: null, value, note: `not found (tried ${describeCandidates(candidates)})` });
+    report.notes.push(`${field}: field not found — please fill it manually: ${short(value)}`);
+    return;
   }
   try {
-    await trigger.click();
-    const editable = await trigger.isEditable().catch(() => false);
-    const segments = value.split(/\s*[>/›]\s*/).filter(Boolean);
-    if (editable && segments.length === 1) await trigger.fill(value).catch(() => undefined);
-    for (const segment of segments) {
-      let clicked = false;
-      for (const sel of SELECTORS.option) {
-        const opt = page.locator(sel, { hasText: new RegExp(`^\\s*${segment.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i") }).first();
-        if (await opt.isVisible({ timeout: 1500 }).catch(() => false)) {
-          await opt.click();
-          clicked = true;
-          break;
-        }
-      }
-      if (!clicked) {
-        notes.push(`${name}: could not auto-select "${segment}" — please pick "${value}" manually`);
-        await page.keyboard.press("Escape").catch(() => undefined);
-        return false;
-      }
-    }
-    return true;
+    await hit.locator.fill(value);
+    report.fields.push({ field, status: "filled", strategy: hit.candidate.strategy, selector: hit.candidate.description, value, note: null });
+    if (hit.candidate.strategy !== "testid") report.notes.push(`${field}: filled via fallback selector (${hit.candidate.strategy}) — double-check it`);
   } catch (err) {
-    notes.push(`${name}: ${errorMessage(err)} — pick "${value}" manually`);
-    return false;
+    report.fields.push({ field, status: "failed", strategy: hit.candidate.strategy, selector: hit.candidate.description, value, note: errorMessage(err) });
+    report.notes.push(`${field}: could not type into the field (${errorMessage(err)}) — please fill it manually: ${short(value)}`);
   }
 }
 
-/** Fill the Vinted upload form for one plan. Never clicks the final Upload/Submit button. */
-export async function fillVintedForm(page: Page, plan: ListingPlan): Promise<string[]> {
-  const notes: string[] = [];
-  await page.goto(plan.url, { waitUntil: "domcontentloaded" });
-  if (/member\/(login|signup)|\/signup|\/login/i.test(page.url()) || (await firstVisible(page, SELECTORS.loginHints, 1500))) {
-    notes.push("You appear to be logged out. Run `video-2-vinted login` first, or log in in this window now.");
+/** Best-effort dropdown: open it, type the value if it is searchable, click the matching option(s). */
+async function pickDropdown(page: Page, field: DropdownField, value: string | null, report: FillReport): Promise<void> {
+  if (!value) {
+    report.fields.push({ field, status: "skipped", strategy: null, selector: null, value: null, note: "no value in the listing" });
+    return;
   }
-  const input = await firstVisible(page, SELECTORS.photoInput, 10_000, "attached");
-  const photos = plan.photos.filter((p) => p.exists).map((p) => p.file);
-  if (input && photos.length) {
-    await input.setInputFiles(photos);
-    await page.waitForTimeout(1500); // let thumbnails start uploading
-  } else notes.push(`Could not find the photo upload input — drag these files in manually: ${photos.join(", ")}`);
+  const candidates = fieldSelectors(field);
+  const hit = await resolveSelector(page, candidates, { timeout: 2000 });
+  if (!hit) {
+    report.fields.push({ field, status: "missing", strategy: null, selector: null, value, note: `dropdown not found (tried ${describeCandidates(candidates)})` });
+    report.notes.push(`${field}: dropdown not found — pick "${value}" manually`);
+    return;
+  }
+  const base = { field, strategy: hit.candidate.strategy, selector: hit.candidate.description, value };
+  try {
+    await hit.locator.click();
+    const editable = await hit.locator.isEditable().catch(() => false);
+    const segments = value.split(/\s*[>/›]\s*/).filter(Boolean);
+    if (editable && segments.length === 1) await hit.locator.fill(value).catch(() => undefined);
+    for (const segment of segments) {
+      // Poll all option selectors (options often render asynchronously); unicode-aware "word end" for ė, é, ł, …
+      const text = new RegExp(`^\\s*${segment.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}])`, "iu");
+      const opt = await resolveSelector(
+        page,
+        OPTION_SELECTORS.map((sel) => ({ strategy: "css" as const, description: sel, locate: (p: Page) => p.locator(sel, { hasText: text }) })),
+        { timeout: 1500, interval: 100 },
+      );
+      if (opt) await opt.locator.click();
+      const clicked = !!opt;
+      if (!clicked) {
+        report.fields.push({ ...base, status: "failed", note: `option "${segment}" not found` });
+        report.notes.push(`${field}: could not auto-select "${segment}" — please pick "${value}" manually`);
+        await page.keyboard.press("Escape").catch(() => undefined);
+        return;
+      }
+    }
+    report.fields.push({ ...base, status: "selected", note: null });
+  } catch (err) {
+    report.fields.push({ ...base, status: "failed", note: errorMessage(err) });
+    report.notes.push(`${field}: ${errorMessage(err)} — pick "${value}" manually`);
+  }
+}
 
-  await fillField(page, "title", SELECTORS.title, plan.fields.title, notes);
-  await fillField(page, "description", SELECTORS.description, plan.fields.description, notes);
+async function anyVisible(page: Page, selectors: readonly string[]): Promise<boolean> {
+  for (const sel of selectors) if (await page.locator(sel).first().isVisible().catch(() => false)) return true;
+  return false;
+}
+
+/**
+ * Fill the listing form on the page that is already open (Vinted, or a local mock form in tests / previews).
+ * Never clicks the final Upload/publish button, and never touches a CAPTCHA: if one is showing, nothing is filled
+ * and the human is asked to take over.
+ */
+export async function fillListingForm(page: Page, plan: ListingPlan): Promise<FillReport> {
+  const report: FillReport = { fields: [], notes: [], captcha: false, loggedOut: false };
+  if (/member\/(login|signup)|\/signup|\/login/i.test(page.url()) || (await anyVisible(page, LOGIN_HINTS))) {
+    report.loggedOut = true;
+    report.notes.push("You appear to be logged out. Run `video-2-vinted login` first, or log in in this window now.");
+  }
+  if (await anyVisible(page, CAPTCHA_HINTS)) {
+    report.captcha = true;
+    report.notes.push("A CAPTCHA / bot check is showing. video-2-vinted never solves or bypasses these: solve it yourself, then fill the form by hand (nothing was filled).");
+    for (const field of FORM_FIELDS) report.fields.push({ field, status: "skipped", strategy: null, selector: null, value: null, note: "CAPTCHA showing" });
+    return report;
+  }
+
+  const photos = plan.photos.filter((p) => p.exists).map((p) => p.file);
+  const photoCandidates = fieldSelectors("photos");
+  const input = await resolveSelector(page, photoCandidates, { timeout: 10_000, state: "attached" });
+  if (input && photos.length) {
+    await input.locator.setInputFiles(photos);
+    report.fields.push({ field: "photos", status: "filled", strategy: input.candidate.strategy, selector: input.candidate.description, value: `${photos.length} file(s)`, note: null });
+    await page.waitForTimeout(1500); // let thumbnails start uploading
+  } else {
+    report.fields.push({ field: "photos", status: "missing", strategy: null, selector: null, value: `${photos.length} file(s)`, note: input ? "no photo files" : `upload input not found (tried ${describeCandidates(photoCandidates)})` });
+    report.notes.push(`photos: could not find the photo upload input — drag these files in manually: ${photos.join(", ")}`);
+  }
+
+  await fillText(page, "title", plan.fields.title, report);
+  await fillText(page, "description", plan.fields.description, report);
   // Taxonomy-mapped, localized labels (fall back to the text as written when unmapped).
-  await pickDropdown(page, "Category", SELECTORS.category, plan.fields.categoryLabel ?? plan.fields.category, notes);
-  await pickDropdown(page, "Brand", SELECTORS.brand, plan.fields.brandLabel ?? plan.fields.brand, notes);
-  await pickDropdown(page, "Size", SELECTORS.size, plan.fields.sizeLabel ?? plan.fields.size, notes);
-  await pickDropdown(page, "Condition", SELECTORS.condition, plan.fields.localizedConditionLabel ?? plan.fields.conditionLabel, notes);
-  await fillField(page, "price", SELECTORS.price, plan.fields.price, notes);
-  return notes;
+  await pickDropdown(page, "category", plan.fields.categoryLabel ?? plan.fields.category, report);
+  await pickDropdown(page, "brand", plan.fields.brandLabel ?? plan.fields.brand, report);
+  await pickDropdown(page, "size", plan.fields.sizeLabel ?? plan.fields.size, report);
+  await pickDropdown(page, "condition", plan.fields.localizedConditionLabel ?? plan.fields.conditionLabel, report);
+  await fillText(page, "price", plan.fields.price, report);
+
+  const missing = report.fields.filter((f) => f.status === "missing" || f.status === "failed").map((f) => f.field);
+  if (missing.length) report.notes.push(`Complete by hand: ${missing.join(", ")}. Then review everything and click Upload yourself.`);
+  return report;
+}
+
+/** Open `<domain>/items/new` and fill the Vinted upload form for one plan. Never clicks the final Upload/Submit button. */
+export async function fillVintedForm(page: Page, plan: ListingPlan): Promise<FillReport> {
+  await page.goto(plan.url, { waitUntil: "domcontentloaded" });
+  return fillListingForm(page, plan);
+}
+
+/** Click "Save draft" (draft mode). Refuses anything that looks like the publish button. */
+async function clickSaveDraft(page: Page): Promise<{ clicked: boolean; note: string | null }> {
+  const hit = await resolveSelector(page, saveDraftSelectors(), { timeout: 3000 });
+  if (!hit) return { clicked: false, note: null };
+  const text = ((await hit.locator.innerText().catch(() => "")) || (await hit.locator.getAttribute("aria-label").catch(() => "")) || "").trim();
+  if (isPublishButtonText(text)) return { clicked: false, note: `Refused to click "${text}": it looks like the publish button` };
+  await hit.locator.click();
+  return { clicked: true, note: hit.candidate.strategy === "testid" ? null : `Save draft matched via fallback selector (${hit.candidate.strategy})` };
 }
 
 /** Wait until the human submits (page leaves /items/new) or closes the tab (skip). */
@@ -214,23 +265,24 @@ export class VintedPlaywrightLister implements ListingAdapter {
         const page = context.pages()[0] && i === 0 ? context.pages()[0]! : await context.newPage();
         try {
           ctx.log(`[${i + 1}/${plans.length}] Filling "${plan.fields.title}"…`);
-          const notes = await fillVintedForm(page, plan);
+          const report = await fillVintedForm(page, plan);
+          const notes = report.notes;
           for (const n of notes) ctx.log(`  ⚠ ${n}`);
+          const withFields = (r: ListerResult): ListerResult => ({ ...r, fields: report.fields });
           if (this.mode === "draft") {
-            const btn = await firstVisible(page, SELECTORS.saveDraft, 3000);
-            if (btn) {
-              await btn.click();
+            const draft = report.captcha ? { clicked: false, note: null } : await clickSaveDraft(page);
+            if (draft.clicked) {
               await page.waitForTimeout(2000);
-              results.push(result(plan, true, "draft_saved", "Form filled and saved as draft (not published)", notes));
+              results.push(withFields(result(plan, true, "draft_saved", "Form filled and saved as draft (not published)", [...notes, ...(draft.note ? [draft.note] : [])])));
             } else {
-              results.push(result(plan, true, "filled", "Form filled; no Save draft button found — save or discard manually", notes));
+              results.push(withFields(result(plan, true, "filled", "Form filled; no Save draft button found — save or discard manually", [...notes, ...(draft.note ? [draft.note] : [])])));
             }
             continue;
           }
           ctx.log("  ⏸  Review the form in the browser, fix anything flagged, solve any CAPTCHA, then click Upload yourself.");
           const decision = await confirm(plan, page);
-          if (decision === "submitted") results.push(result(plan, true, "submitted_by_user", "Submitted by the user", notes));
-          else results.push(result(plan, true, "skipped", decision === "abort" ? "Stopped by user" : "Skipped by user", notes));
+          if (decision === "submitted") results.push(withFields(result(plan, true, "submitted_by_user", "Submitted by the user", notes)));
+          else results.push(withFields(result(plan, true, "skipped", decision === "abort" ? "Stopped by user" : "Skipped by user", notes)));
           if (decision === "abort") break;
         } catch (err) {
           results.push(result(plan, false, "failed", errorMessage(err)));

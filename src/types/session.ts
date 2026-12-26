@@ -157,6 +157,19 @@ export const LISTER_RESULT_STATUSES = [
   "failed",
 ] as const;
 
+/** How one Vinted form field was handled by the browser filler (which selector matched, or why it wasn't filled). */
+export const FieldFillSchema = z.object({
+  field: z.string(),
+  status: z.enum(["filled", "selected", "missing", "failed", "skipped"]),
+  /** Strategy of the matching selector: testid, role, label, placeholder, name, id, text, css. */
+  strategy: z.string().nullable().default(null),
+  /** Human-readable description of the selector that matched. */
+  selector: z.string().nullable().default(null),
+  value: z.string().nullable().default(null),
+  note: z.string().nullable().default(null),
+});
+export type FieldFill = z.infer<typeof FieldFillSchema>;
+
 export const ListerResultSchema = z.object({
   itemId: z.string(),
   adapter: z.string(),
@@ -167,6 +180,8 @@ export const ListerResultSchema = z.object({
   notes: z.array(z.string()).default([]),
   outputDir: z.string().optional(),
   plan: z.unknown().optional(),
+  /** Per-field fill report of browser modes (assisted / draft). */
+  fields: z.array(FieldFillSchema).optional(),
   at: z.string(),
 });
 export type ListerResult = z.infer<typeof ListerResultSchema>;

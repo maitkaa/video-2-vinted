@@ -16,6 +16,8 @@ import { createProvider, PROVIDER_NAMES } from "../providers/factory.js";
 import { ExportAdapter } from "../listers/export.js";
 import { VINTED_LIST_MODES, VintedPlaywrightLister, loginInteractive, type ConfirmFn, type VintedListMode } from "../listers/vinted.js";
 import { runLister } from "../listers/run.js";
+import { buildListingPreview, defaultPreviewDir, writeListingPreview } from "../listers/preview.js";
+import { screenshotPreviewForms } from "../listers/fixture-form.js";
 import { startServer } from "../server/index.js";
 import {
   DEFAULT_MAX_PHOTOS_PER_ITEM,
@@ -346,11 +348,14 @@ program
   .option("--profile-dir <dir>", "browser profile directory")
   .option("--browser <path>", "Chrome/Chromium executable")
   .option("--items <ids>", "comma-separated item ids (must all be approved)", list)
+  .option("--preview", "with --mode dry-run: also write a visual preview (preview.html + preview.json); never opens Vinted")
+  .option("--out <dir>", "with --preview: output directory (default: exports/<sessionId>/preview)")
   .option("--json", "print results as JSON")
   .action(async (o) => {
     const s = store();
     const id = await s.resolveSessionId(o.session);
     const mode = o.mode as VintedListMode;
+    if (o.preview && mode !== "dry-run") throw new AppError("--preview only works with --mode dry-run (a preview never opens a browser)");
     const session = await s.get(id);
     const items = selectApprovedItems(session, o.items);
     console.log(`${mode === "dry-run" ? "Planning" : "Listing"} ${items.length} approved item(s) from ${id} (${mode})…`);
@@ -370,8 +375,48 @@ program
         }
         for (const n of r.notes) console.log(`    · ${n}`);
       }
+    if (o.preview) {
+      const preview = buildListingPreview(s, out.session, { itemIds: o.items, domain: o.domain });
+      const files = await writeListingPreview(preview, o.out ?? defaultPreviewDir(id));
+      console.log(`👁  Preview: ${files.htmlFile}  (+ preview.json; nothing was sent to Vinted)`);
+    }
     if (out.results.some((r) => !r.ok)) process.exitCode = 1;
     if (mode !== "dry-run") process.exit(process.exitCode ?? 0);
+  });
+
+program
+  .command("preview")
+  .description("Visual dry-run preview of APPROVED items: what would be filled into the Vinted form (HTML + JSON). Never opens or contacts Vinted")
+  .option("-s, --session <id>", "session id (default: latest)")
+  .option("--items <ids>", "comma-separated item ids (must all be approved)", list)
+  .option("--domain <url>", "Vinted domain for the form URL and label language (default: the session's)", domain)
+  .option("-o, --out <dir>", "output directory (default: exports/<sessionId>/preview)")
+  .option("--screenshot", "also fill a LOCAL mock form in headless Chrome and save a PNG per item (no network, not Vinted)")
+  .option("--browser <path>", "Chrome/Chromium executable for --screenshot")
+  .option("--json", "print the preview JSON instead of writing files")
+  .action(async (o) => {
+    const s = store();
+    const id = await s.resolveSessionId(o.session);
+    const preview = buildListingPreview(s, await s.get(id), { itemIds: o.items, domain: o.domain });
+    if (o.json && !o.screenshot) return console.log(JSON.stringify(preview, null, 2));
+    const dir = o.out ?? defaultPreviewDir(id);
+    const files = await writeListingPreview(preview, dir);
+    console.log(`👁  Dry-run preview of ${preview.items.length} approved item(s) → ${files.htmlFile}`);
+    console.log(`    ${files.jsonFile}`);
+    for (const it of preview.items) {
+      const review = it.fields.filter((f) => f.needsReview).map((f) => f.field);
+      console.log(`  ${it.ready ? "✔" : "✖"} #${it.index + 1} ${it.title}  · ${it.photos.length} photo(s)${review.length ? `  · check: ${review.join(", ")}` : ""}`);
+    }
+    if (o.screenshot) {
+      const shots = await screenshotPreviewForms(preview, dir, { executablePath: o.browser });
+      for (const shot of shots) {
+        const missing = shot.report.fields.filter((f) => f.status === "missing" || f.status === "failed").map((f) => f.field);
+        console.log(`  📸 ${shot.file}${missing.length ? `  (not filled: ${missing.join(", ")})` : ""}`);
+      }
+      if (o.json) console.log(JSON.stringify({ preview, screenshots: shots.map((x) => ({ itemId: x.itemId, file: x.file, fields: x.report.fields })) }, null, 2));
+    }
+    console.log(`  ${preview.disclaimer}`);
+    if (preview.items.some((i) => !i.ready)) process.exitCode = 1;
   });
 
 program

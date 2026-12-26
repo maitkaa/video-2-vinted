@@ -32,6 +32,9 @@ import {
   sessionLocale,
   splitItem,
 } from "../store/operations.js";
+import { TriageRequestSchema, applyTriage, triageProgress } from "../store/triage.js";
+import { FrameSelectionSchema, applyFrameSelection, framePickerView } from "../store/picker.js";
+import { buildListingPreview, renderPreviewHtml, type ListingPreview } from "../listers/preview.js";
 import { mapListingTaxonomy, taxonomyCatalog } from "../taxonomy/map.js";
 import { createPriceCompsProvider, priceCompsRequest, priceCompsStatus, type PriceCompsProvider } from "../pricing/index.js";
 import { suggestItemPrice, suggestSessionPrices } from "../pricing/session.js";
@@ -105,6 +108,8 @@ export function serializeSession(session: Session, env: NodeJS.ProcessEnv = proc
     ...session,
     photoCap: cap,
     resolvedLocale,
+    /** Review progress (pending / approved / rejected / done counts) for the triage UI. */
+    progress: triageProgress(session),
     items: session.items.map((item: Item) => {
       let listing = null;
       let listingError: string | null = null;
@@ -195,6 +200,11 @@ const ListRequestSchema = z.object({
   mode: z.enum(VINTED_LIST_MODES).default("dry-run"),
   domain: z.string().optional(),
   itemIds: z.array(z.string()).optional(),
+});
+
+const PreviewRequestSchema = z.object({
+  itemIds: z.array(z.string()).optional(),
+  domain: z.string().optional(),
 });
 
 const ExportRequestSchema = z.object({
@@ -509,6 +519,56 @@ export function createApp(opts: AppOptions): Hono {
     const patch = ItemPatchSchema.parse(await jsonBody(c));
     const session = await store.update(c.req.param("id"), (s) => void applyItemPatch(s, c.req.param("itemId"), patch));
     return c.json({ session: serialize(session) });
+  });
+
+  /** Keyboard triage step: approve / reject / back to pending (same approval gate as PATCH), plus the next item to review. */
+  app.post("/api/sessions/:id/triage", async (c) => {
+    const req = TriageRequestSchema.parse(await jsonBody(c));
+    let nextItemId: string | null = null;
+    const session = await store.update(c.req.param("id"), (s) => void (nextItemId = applyTriage(s, req).nextItemId));
+    return c.json({ session: serialize(session), itemId: req.itemId, nextItemId, progress: triageProgress(session) });
+  });
+
+  /** Side-by-side frame picker: candidates with sharpness rank/badge, original vs processed variant, label marker, cap state. */
+  app.get("/api/sessions/:id/items/:itemId/frames", async (c) => {
+    const session = await store.get(c.req.param("id"));
+    return c.json({ picker: framePickerView(session, c.req.param("itemId")) });
+  });
+
+  /** Replace the item's photo selection in one step (`{ frameIds, reorder? }`); over the photo cap → 422 `photo_cap`. */
+  app.post("/api/sessions/:id/items/:itemId/frames/select", async (c) => {
+    const sel = FrameSelectionSchema.parse(await jsonBody(c));
+    const itemId = c.req.param("itemId");
+    const session = await store.update(c.req.param("id"), (s) => void applyFrameSelection(s, itemId, sel));
+    return c.json({ session: serialize(session), picker: framePickerView(session, itemId) });
+  });
+
+  /** Visual dry-run preview for approved items (JSON). Never opens a browser or contacts Vinted; nothing is stored. */
+  const previewFor = async (id: string, req: z.infer<typeof PreviewRequestSchema>): Promise<ListingPreview> => {
+    const session = await store.get(id);
+    return buildListingPreview(store, session, { itemIds: req.itemIds, domain: safeDomain(req.domain), env });
+  };
+  const frameUrl = (id: string, filename: string) => `/api/sessions/${encodeURIComponent(id)}/frames/${encodeURIComponent(filename)}`;
+
+  app.post("/api/sessions/:id/preview", async (c) => {
+    const id = c.req.param("id");
+    const req = PreviewRequestSchema.parse(await jsonBody(c));
+    const preview = await previewFor(id, req);
+    const items = preview.items.map((it) => ({ ...it, photos: it.photos.map((p) => ({ ...p, url: frameUrl(id, p.filename) })) }));
+    const query = new URLSearchParams();
+    if (req.itemIds?.length) query.set("items", req.itemIds.join(","));
+    if (req.domain) query.set("domain", req.domain);
+    const qs = query.toString();
+    return c.json({ preview: { ...preview, items }, htmlUrl: `/api/sessions/${encodeURIComponent(id)}/preview.html${qs ? `?${qs}` : ""}` });
+  });
+
+  /** Same preview as an HTML page (photos served by this local API). `?items=a,b&domain=…` */
+  app.get("/api/sessions/:id/preview.html", async (c) => {
+    const id = c.req.param("id");
+    const items = c.req.query("items");
+    const preview = await previewFor(id, { itemIds: items ? items.split(",").map((s) => s.trim()).filter(Boolean) : undefined, domain: c.req.query("domain") });
+    const html = renderPreviewHtml(preview, { photoSrc: (p) => (p.exists ? frameUrl(id, p.filename) : null), imgSrc: "'self'" });
+    return c.html(html);
   });
 
   app.post("/api/sessions/:id/items/merge", async (c) => {
