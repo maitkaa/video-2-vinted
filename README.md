@@ -1,23 +1,33 @@
 # video-2-vinted
 
+<!-- CI badge: once this repository is published, uncomment and replace OWNER/REPO:
+[![CI](https://github.com/OWNER/REPO/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/REPO/actions/workflows/ci.yml)
+-->
+> **CI:** a GitHub Actions workflow ships in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (typecheck, tests, build on Node 22 and 24). There is no public repository URL yet, so there is no badge; see the comment at the top of this file.
+
 **Film your stuff once. Review. Approve. List.**
 
-`video-2-vinted` turns **one continuous video** of you placing items on a table one by one into **ready-to-review Vinted listing drafts**: it splits the video into items, picks the sharpest photos of each, asks a vision model *you* choose (bring your own key, or run locally) to draft title/description/brand/size/condition/price, and gives you a local web UI to fix and **approve** everything. Only approved items can be exported or listed, and listing on Vinted is **human-in-the-loop**: the tool fills in the form and *you* click Upload.
+`video-2-vinted` turns **one continuous video** of you placing items on a table one by one into **ready-to-review Vinted listing drafts**. It splits the video into items, picks the sharpest photos of each, asks a vision model *you* choose (bring your own key, or run locally) to draft title, description, brand, size, condition and price, and gives you a fast, keyboard-first local web UI to fix and **approve** everything. Only approved items can be previewed, exported or listed, and listing on Vinted is **human-in-the-loop**: the tool fills in the form and *you* click Upload.
 
-- 🎬 **Video → items** with `ffmpeg`/`ffprobe`: deterministic motion segmentation + real sharpness ranking (Laplacian variance)
+## Features
+
+- 🎬 **Video → items** with `ffmpeg`/`ffprobe`: deterministic motion segmentation + real sharpness ranking (Laplacian variance). Streams long videos in constant memory
 - 🖼️ **Listing-ready photos**: auto-crop to the item, straighten slightly rotated items, bounded lighting/white-balance normalization. The original frame is always kept
 - 🏷️ **Label / tag / barcode zoom crops** sent to the vision model so brand, size and materials come from the label, not a guess
+- 📷 **Max photos per item** (default 5, up to 20), enforced everywhere: extraction, merge, split, selection, approval, export and listing
 - 📦 **Multi-video batches** and **re-extract** with new options without losing your review work
 - 🔑 **BYOK AI vision**: OpenAI, Anthropic, Gemini, Ollama (local), or an offline Mock, all returning a Zod-validated draft
-- 🧑‍⚖️ **Local review UI** (React): keep/drop & reorder photos, split/merge items, edit every field, approve/reject
+- ⌨️ **Keyboard-first triage**: `A` approve, `R` reject, `S` split, `M` merge, `←`/`→` (or `J`/`K`) to move, `?` for help, with a live progress bar. Same approval gate as the buttons
+- 🖼️ **Side-by-side frame picker**: original vs processed, sharpness badges ("sharpest", "#2 of 5"), label-crop markers, keep/drop/reorder with the photo cap enforced
+- 👁️ **Visual dry-run preview**: a self-contained HTML/JSON page showing exactly what would go into the Vinted form (photos, title, description, localized taxonomy labels, price, condition). It never opens or contacts Vinted
 - 🌍 **Listing language & 9 Vinted domains** (lt, ee, de, fr, co.uk, it, es, pl, com): pick the language per session; the AI writes in it and labels follow it
-- 🗂️ **Built-in Vinted taxonomy** (offline): category / brand / size / condition mapped deterministically from free text in any supported language, with localized labels, confidence and "check this" flags
-- 💡 **Price comps**: offline reference table that always works, plus an optional external provider of your own (with fast timeout and offline fallback). Shown next to the price; never applied behind your back
-- 🛡️ **Hard approval gate** in the API *and* in every lister: nothing unapproved is ever exported or listed
-- 🛍️ **Assisted Vinted listing** via Playwright with your own logged-in browser profile, or **export** folders for manual upload
+- 🗂️ **Built-in Vinted taxonomy** (offline): category, brand, size and condition mapped deterministically from free text in any supported language, with localized labels, confidence and "check this" flags
+- 💡 **Price comps**: an offline reference table that always works, plus an optional external provider of your own. Shown next to the price, never applied behind your back
+- 🛡️ **Hard approval gate** in the API *and* in every lister and the preview: nothing unapproved is ever exported, previewed or listed
+- 🛍️ **Assisted Vinted listing** via Playwright with your own logged-in browser profile, with **resilient fallback selectors** and a per-field fill report. Or **export** folders for manual upload
 - 💾 Everything stays on your machine in a plain JSON workspace
 
-> Not affiliated with or endorsed by Vinted. Read the [Terms of Service & safety](#vinted-terms-of-service--safety) section before using the browser lister.
+> Not affiliated with or endorsed by Vinted. Read [Vinted Terms of Service & safety](#vinted-terms-of-service--safety) before using the browser lister.
 
 ---
 
@@ -28,25 +38,27 @@
  │ one video  │ ──────────▶ │ items + sharpest     │ ─────────▶ │ AI listing draft │
  │ (phone)    │  ffmpeg     │ frames per item      │  BYOK AI   │ per item (Zod)   │
  └────────────┘             └──────────────────────┘            └────────┬─────────┘
-                                                                          │ review (web UI)
+                                                                          │ review UI (keyboard-first)
                                                                           ▼
-           ┌───────────────────────────┐   approved only   ┌──────────────────────────┐
-           │ export/  01.jpg 02.jpg …  │ ◀──────────────── │ edit · split · merge ·   │
-           │ listing.md  listing.json  │                   │ reorder · ✓ approve      │
-           └───────────────────────────┘                   └────────────┬─────────────┘
-                                                                        │ approved only
-                                                                        ▼
-                                                    ┌──────────────────────────────────┐
-                                                    │ Vinted (assisted): form filled,  │
-                                                    │ YOU review + click Upload        │
-                                                    └──────────────────────────────────┘
+                                                   ┌────────────────────────────────────┐
+                                                   │ A approve · R reject · S split ·   │
+                                                   │ M merge · frame picker · edit      │
+                                                   └─────────────────┬──────────────────┘
+                                                                     │ approved only (hard gate)
+                  ┌──────────────────────────────┬───────────────────┴──────────────────┐
+                  ▼                              ▼                                      ▼
+   ┌───────────────────────────┐  ┌──────────────────────────────┐  ┌──────────────────────────────────┐
+   │ export/  01.jpg 02.jpg …  │  │ 👁 dry-run preview           │  │ Vinted (assisted / draft):       │
+   │ listing.md  listing.json  │  │ preview.html + preview.json  │  │ form filled, YOU review + click  │
+   └───────────────────────────┘  │ no browser, no Vinted        │  │ Upload. Never auto-published     │
+                                  └──────────────────────────────┘  └──────────────────────────────────┘
 ```
 
-**Filming tips:** fixed phone (tripod/stack of books), good light, plain table. Put an item down, take your hands away, hold still **~2 seconds**, then swap to the next item. Flip or rotate an item between holds if you want more angles (each hold becomes an item; merge them in the UI).
+**Filming tips:** fixed phone (tripod or a stack of books), good light, plain table. Put an item down, take your hands away, hold still for **~2 seconds**, then swap to the next item. Flip or rotate an item between holds if you want more angles (each hold becomes an item; merge them in the UI with `M`).
 
 ## Quickstart
 
-Requirements: **Node ≥ 20.12**, **pnpm**, **ffmpeg + ffprobe** on your `PATH`, and (for the Vinted lister) Google Chrome or Chromium.
+Requirements: **Node ≥ 22.12**, **pnpm** (12.x, matching the lockfile), **ffmpeg + ffprobe** on your `PATH`, and (for the Vinted lister and preview screenshots) Google Chrome or Chromium.
 
 ```bash
 pnpm install
@@ -57,52 +69,74 @@ pnpm cli ingest ~/Videos/haul.mp4 --analyze --provider mock --domain https://www
 #    …or several videos at once (one batch, one session per video)
 pnpm cli ingest ~/Videos/haul-1.mp4 ~/Videos/haul-2.mp4 --batch "Spring clear-out"
 
-# 2. Review & approve in the browser
+# 2. Review & approve in the browser (press ? for keyboard shortcuts)
 pnpm build && pnpm cli review   # → http://127.0.0.1:5174
 
-# 3a. Export approved items as folders (photos + copy-paste text)
+# 3. See exactly what would be filled in, without touching Vinted
+pnpm cli preview                # → exports/<sessionId>/preview/preview.html
+
+# 4a. Export approved items as folders (photos + copy-paste text)
 pnpm cli export
 
-# 3b. …or list them on Vinted with you in the loop
+# 4b. …or list them on Vinted with you in the loop
 pnpm cli login --domain https://www.vinted.lt     # once: log in manually in the real browser window
-pnpm cli list --mode dry-run                      # see exactly what would be filled
+pnpm cli list --mode dry-run --preview            # structured plan + visual preview
 pnpm cli list --mode assisted                     # fills each form; you check it and click Upload
 ```
 
 After `pnpm build`, the CLI is also available as `node dist/cli/index.js` (or `video-2-vinted` once installed / linked with `pnpm link --global`).
 
-## CLI reference
+## BYOK: bring your own AI provider
 
-Global option: `--data-dir <dir>` (default `$VIDEO_2_VINTED_DATA_DIR` or `./.video-2-vinted`). Commands that take `--session` default to the most recent session.
+Keys are read from the environment (or `./.env`, which the CLI loads automatically). They are sent only to the provider you pick, and are never logged, stored in the workspace, or returned by the API (`/api/health` only reports whether a provider is configured). Pick a default with `VIDEO_2_VINTED_PROVIDER`, or per run with `--provider` / the provider dropdown in the UI.
 
-| Command | What it does | Key options |
-|---|---|---|
-| `ingest <video...>` | Probe, segment, extract the sharpest frames, then crop/straighten/normalize them and cut label crops. Several videos (or `--batch`) → one batch, one session per video; a failing video doesn't stop the others | `--name`, `--batch [name]`, `--min-stable-sec 1.5`, `--motion-threshold 0.06`, `--max-frames 5` (max photos per item, 1–20), `--sample-fps 4`, `--no-merge-similar`, `--no-crop`, `--no-straighten`, `--no-normalize`, `--no-label-crops`, `--crop-margin 0.08`, `--max-straighten-deg 15`, `--max-label-crops 2`, `--analyze`, `--provider`, `--language`, `--currency`, `--domain` (stored on the session), `--comps` |
-| `reextract` | Re-run extraction for a session (or single items) with changed options, **preserving review work** ([rules](#re-extract-and-your-review-work)) | `--session`, `--items id1,id2`, `--force`, `--json`, plus every extraction flag of `ingest`. To switch a step back on, use the positive form (`--crop`, `--straighten`, `--normalize`, `--label-crops`, `--merge-similar`). Only flags you pass change; everything else keeps the session's current options |
-| `batches [batchId]` | List batches, or show the per-video status and errors of one batch | `--json` |
-| `analyze` | Draft listings with a vision provider | `--session`, `--provider`, `--model`, `--scope unanalyzed\|pending\|all` (default `pending`), `--items id1,id2`, `--language` (one of the [listing languages](#listing-language-and-domains); stored on the session), `--currency`, `--domain`, `--concurrency`, `--comps` (also store a price suggestion per item) |
-| `locale` | Show or set a session's listing domain / language / currency | `--session`, `--domain vinted.de`, `--language de`, `--currency EUR`, `--clear`, `--json` |
-| `taxonomy` | Show how a session's items map onto the [built-in taxonomy](#built-in-vinted-taxonomy), map free text, or list the categories | `--session`, `--category "Robe midi"`, `--brand`, `--size`, `--condition`, `--language`, `--domain`, `--list`, `--json` |
-| `price` | [Price suggestions](#price-comps) for a session's items (stored, not applied), or free-form | `--session`, `--items`, `--apply` (only prices you haven't edited), `--json`; free-form: `--category`, `--brand`, `--condition`, `--currency`, `--domain` |
-| `review` | Start the local API + review UI | `--port 5174`, `--host 127.0.0.1`, `--no-open` |
-| `login` | Open a visible browser on the Vinted domain to log in once (Google/Apple/2FA fine) | `--domain`, `--profile-dir`, `--browser` |
-| `list` | List **approved** items on Vinted | `--session`, `--mode assisted\|draft\|dry-run` (default `assisted`), `--domain`, `--items`, `--profile-dir`, `--browser`, `--json` |
-| `export` | Export **approved** items to `exports/<sessionId>/<NN>-<slug>/` | `--session`, `--out ./exports`, `--items`, `--keep-status` |
-| `status` | List sessions, or the items of one session (photo and label-crop counts) | `--session`, `--json` |
+### Mock (offline, default)
 
-### Listing modes
+No key, no network. It returns deterministic, realistic-looking sample drafts picked from a small built-in catalog (it does **not** look at your photos), so you can try the whole flow and run the tests.
 
-| Mode | Browser | What happens |
-|---|---|---|
-| `dry-run` | none | Validates approved items, checks every photo file exists, prints the structured plan for `<domain>/items/new` |
-| `assisted` *(default)* | visible | Uploads photos, fills title/description/price, best-effort category/brand/size/condition, then **pauses**. You fix anything flagged, solve any CAPTCHA, click **Upload** yourself, and confirm in the terminal (`Enter` = uploaded, `s` = skip, `q` = stop). Confirmed items become `listed`. |
-| `draft` | visible | Fills the form and clicks **Save draft** if it exists. Never publishes. |
+```bash
+VIDEO_2_VINTED_PROVIDER=mock
+```
 
-From the web UI, assisted/draft runs as a background job: an item counts as submitted when the tab leaves `/items/new`, and as skipped if you close the tab.
+### OpenAI (or any OpenAI-compatible endpoint)
 
-## BYOK providers & environment variables
+```bash
+VIDEO_2_VINTED_PROVIDER=openai
+OPENAI_API_KEY=sk-...
+OPENAI_MODEL=gpt-4o-mini                      # any vision-capable chat model
+# OPENAI_BASE_URL=https://api.openai.com/v1   # e.g. a proxy or another OpenAI-compatible server
+```
 
-Keys are read from the environment (or `./.env`, which the CLI loads automatically). They are sent only to the provider you pick and are never logged or stored in the workspace.
+### Anthropic
+
+```bash
+VIDEO_2_VINTED_PROVIDER=anthropic
+ANTHROPIC_API_KEY=sk-ant-...
+ANTHROPIC_MODEL=claude-3-5-sonnet-latest      # set to a current vision-capable Claude model
+# ANTHROPIC_BASE_URL=https://api.anthropic.com
+```
+
+### Google Gemini
+
+```bash
+VIDEO_2_VINTED_PROVIDER=gemini
+GEMINI_API_KEY=...                            # sent as a header, never in the URL
+GEMINI_MODEL=gemini-2.0-flash
+# GEMINI_BASE_URL=https://generativelanguage.googleapis.com/v1beta
+```
+
+### Ollama (local, no key)
+
+Images never leave your machine.
+
+```bash
+ollama pull llama3.2-vision
+VIDEO_2_VINTED_PROVIDER=ollama
+OLLAMA_BASE_URL=http://127.0.0.1:11434
+OLLAMA_MODEL=llama3.2-vision
+```
+
+### All environment variables
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -134,6 +168,101 @@ Every provider's output is normalized and validated in code, not just asked for 
 - `condition` ∈ `new_with_tags | new_without_tags | very_good | good | satisfactory` (synonyms like "like new" and localized labels like "Sehr gut", "Très bon état", "Labai geras" are mapped)
 - `proposedPrice` `{ min, recommended, max, currency }`: non-negative, rounded to cents, and **auto-ordered** so `min ≤ recommended ≤ max`
 - `confidence` clamped to 0..1; `colors` / `materials` / `flaws` deduplicated string lists
+
+## CLI reference
+
+Global option: `--data-dir <dir>` (default `$VIDEO_2_VINTED_DATA_DIR` or `./.video-2-vinted`). Commands that take `--session` default to the most recent session.
+
+| Command | What it does | Key options |
+|---|---|---|
+| `ingest <video...>` | Probe, segment, extract the sharpest frames, then crop/straighten/normalize them and cut label crops. Several videos (or `--batch`) → one batch, one session per video; a failing video doesn't stop the others | `--name`, `--batch [name]`, `--min-stable-sec 1.5`, `--motion-threshold 0.06`, `--max-frames 5` (max photos per item, 1–20), `--sample-fps 4`, `--no-merge-similar`, `--no-crop`, `--no-straighten`, `--no-normalize`, `--no-label-crops`, `--crop-margin 0.08`, `--max-straighten-deg 15`, `--max-label-crops 2`, `--analyze`, `--provider`, `--language`, `--currency`, `--domain` (stored on the session), `--comps` |
+| `reextract` | Re-run extraction for a session (or single items) with changed options, **preserving review work** ([rules](#re-extract-and-your-review-work)) | `--session`, `--items id1,id2`, `--force`, `--json`, plus every extraction flag of `ingest`. To switch a step back on, use the positive form (`--crop`, `--straighten`, `--normalize`, `--label-crops`, `--merge-similar`). Only flags you pass change; everything else keeps the session's current options |
+| `batches [batchId]` | List batches, or show the per-video status and errors of one batch | `--json` |
+| `analyze` | Draft listings with a vision provider | `--session`, `--provider`, `--model`, `--scope unanalyzed\|pending\|all` (default `pending`), `--items id1,id2`, `--language` (one of the [listing languages](#listing-language-and-domains); stored on the session), `--currency`, `--domain`, `--concurrency`, `--comps` (also store a price suggestion per item) |
+| `locale` | Show or set a session's listing domain / language / currency | `--session`, `--domain vinted.de`, `--language de`, `--currency EUR`, `--clear`, `--json` |
+| `taxonomy` | Show how a session's items map onto the [built-in taxonomy](#built-in-vinted-taxonomy), map free text, or list the categories | `--session`, `--category "Robe midi"`, `--brand`, `--size`, `--condition`, `--language`, `--domain`, `--list`, `--json` |
+| `price` | [Price suggestions](#price-comps) for a session's items (stored, not applied), or free-form | `--session`, `--items`, `--apply` (only prices you haven't edited), `--json`; free-form: `--category`, `--brand`, `--condition`, `--currency`, `--domain` |
+| `review` | Start the local API + review UI ([keyboard triage](#keyboard-shortcuts), [frame picker](#frame-picker)) | `--port 5174`, `--host 127.0.0.1`, `--no-open` |
+| `login` | Open a visible browser on the Vinted domain to log in once (Google/Apple/2FA fine) | `--domain`, `--profile-dir`, `--browser` |
+| `list` | List **approved** items on Vinted | `--session`, `--mode assisted\|draft\|dry-run` (default `assisted`), `--domain`, `--items`, `--profile-dir`, `--browser`, `--json`, `--preview` + `--out <dir>` (dry-run only: also write the [visual preview](#visual-dry-run-preview)) |
+| `preview` | [Visual dry-run preview](#visual-dry-run-preview) of **approved** items: `preview.html` (self-contained) + `preview.json` showing exactly what would be filled into the Vinted form. Never opens a browser on Vinted or contacts it | `--session`, `--items`, `--domain`, `--out` (default `exports/<sessionId>/preview`), `--json`, `--screenshot` (fill a **local mock form** in headless Chrome and save a PNG per item), `--browser` |
+| `export` | Export **approved** items to `exports/<sessionId>/<NN>-<slug>/` | `--session`, `--out ./exports`, `--items`, `--keep-status` |
+| `status` | List sessions, or the items of one session (photo and label-crop counts) | `--session`, `--json` |
+
+### Listing modes
+
+| Mode | Browser | What happens |
+|---|---|---|
+| `dry-run` | none | Validates approved items, checks every photo file exists, prints the structured plan for `<domain>/items/new`. Add `--preview` for the [visual preview](#visual-dry-run-preview) |
+| `assisted` *(default)* | visible | Uploads photos, fills title/description/price, best-effort category/brand/size/condition, then **pauses**. You fix anything flagged, solve any CAPTCHA, click **Upload** yourself, and confirm in the terminal (`Enter` = uploaded, `s` = skip, `q` = stop). Confirmed items become `listed`. |
+| `draft` | visible | Fills the form and clicks **Save draft** if it exists. Never publishes: a matched button whose text looks like "Upload"/"Publish" is refused. |
+
+From the web UI, assisted/draft runs as a background job: an item counts as submitted when the tab leaves `/items/new`, and as skipped if you close the tab.
+
+### Selector resilience
+
+Vinted changes its markup, so each form field has an **ordered fallback selector set** (`src/listers/selectors.ts`), tried in this priority:
+
+1. `data-testid` (Vinted's known test ids, e.g. `title--input`, `catalog-select-dropdown-input`)
+2. ARIA role + accessible name (`textbox` / `combobox` / `spinbutton` named "Title", "Titel", "Pavadinimas", …)
+3. `<label>` text, in all supported listing languages
+4. placeholder text
+5. `name` attribute, then `id` (exact, then partial)
+6. visible text (dropdowns only)
+
+Every poll checks the candidates in priority order, so the best available selector wins. Each browser result carries a **per-field fill report** (`results[].fields`: `field`, `status` = `filled` / `selected` / `missing` / `failed` / `skipped`, the `strategy` and `selector` that matched, and a `note`), plus plain-language notes for manual completion, such as "price: field not found — please fill it manually: 12.00", "title: filled via fallback selector (role) — double-check it" and "Complete by hand: brand, price. Then review everything and click Upload yourself." If a **CAPTCHA or bot check** is showing, nothing is filled and you are asked to take over. The tool never tries to solve or bypass it, and it never clicks the final Upload/publish button.
+
+## Review UI
+
+`pnpm cli review` serves the built UI and a local REST API on `127.0.0.1:5174`. Every item is a card with its photos, the editable draft (with taxonomy chips and price suggestions) and approve/reject buttons. The toolbar shows a **progress bar** (approved / rejected / done out of all items, "12/30 triaged"), and a hint line lists the shortcuts.
+
+### Keyboard shortcuts
+
+The current item has a highlighted outline. Click a card to make it current.
+
+| Key | Action |
+|---|---|
+| `A` | Approve the current item, then jump to the next pending one |
+| `R` | Reject the current item, then jump to the next pending one |
+| `U` | Set the current item back to pending |
+| `S` | Split the current item in the middle (the later frames become a new item) |
+| `M` | Merge the current item with the next one |
+| `Shift` + `M` | Merge the current item with the previous one |
+| `→` / `J` | Next item |
+| `←` / `K` | Previous item |
+| `P` | Open the frame picker for the current item |
+| `?` | Show / hide the shortcut help |
+| `Esc` | Close the help or the frame picker |
+
+- Shortcuts **never fire while you type** in an input, textarea, select or contenteditable, and anything with **Ctrl, ⌘/Meta or Alt** is left to the browser and OS. Holding a key down doesn't repeat approve, reject, split or merge.
+- `A` goes through **the same API and approval gate** as the ✓ Approve button (`POST /api/sessions/:id/triage`). If the item can't be approved (no title or description, price 0, no photos, more photos than the cap, …), the server's message is shown and the item stays where it is. An item with **unsaved edits** is not approved by keyboard: click Save, or the ✓ Approve button, which saves and approves.
+- Split and merge follow the normal rules: only adjacent items merge, the merged selection is capped at the photo cap, and listed/exported items are locked.
+
+### Frame picker
+
+**🖼 Pick frames** on a card (or `P`) opens every candidate frame of the item side by side:
+
+- **Original vs processed**: when auto-crop / straighten / normalize produced a variant, both are shown next to each other. Click one to use it (the processing notes are in the tooltip).
+- **Sharpness badge**: the Laplacian score plus its rank among the item's photos: "sharpest", "#2 of 5", or "soft · #4 of 5" below half the best score. Label crops are ranked among label crops.
+- **🏷 label crop** marker for zoomed tag/label crops (OCR aids, not listing photos unless you keep one).
+- **Selected state**: "✓ photo 1, 2, …" in upload order, "n/5 photos selected" in the header.
+- **Photo cap**: at the cap, "keep" is disabled for unselected frames. The API refuses anyway with **422 `photo_cap`**, and the error is shown. Dropping is always allowed.
+- Keyboard: `←`/`→` move the cursor, `Space`/`Enter` keep/drop, `O` original/processed, `Shift`+`←`/`→` reorder, `Esc` close.
+- Keep/drop/reorder only change the selection and order. Frame files are never deleted.
+
+### Visual dry-run preview
+
+**👁 Preview** in the toolbar, `video-2-vinted preview`, `list --mode dry-run --preview`, or `POST /api/sessions/:id/preview` shows, for every **approved** item, exactly what the browser lister would put into the Vinted form:
+
+- the photos in upload order (capped at max photos per item),
+- title and description (with length counters),
+- category, brand, size and condition as the **localized taxonomy labels** that would be picked (e.g. "Damen > Kleidung > Kleider", "Sehr gut"), with match confidence and "check in Vinted" flags,
+- the price and currency (plus the last price-comps suggestion, as rough guidance),
+- colours and materials (which you pick by hand), warnings and the remaining manual steps.
+
+The CLI writes `preview.html` (self-contained: photos embedded as data URIs, and a Content-Security-Policy that blocks scripts and network access) and `preview.json` to `exports/<sessionId>/preview/` (or `--out`). The UI shows the same preview inline, with an "Open as page" link. The preview is **read-only**: it opens no browser on Vinted, contacts nothing, stores nothing on the items, and refuses unapproved items like export and list do.
+
+`preview --screenshot` additionally runs the real form filler against a **local mock form** (`src/listers/fixture-form.ts`, a Vinted-*style* form, not Vinted's markup) in a throw-away headless Chrome with **every network request blocked**, and saves a PNG of each filled form, together with the per-field fill report. The tests use the same fixture to check the selector fallbacks.
 
 ## How extraction works
 
@@ -258,14 +387,14 @@ Where it shows up:
 - **Never overwrites your price:** suggestions are stored on the item (`priceComps`) and shown next to the price field with their source. **Apply** copies them into the form, and nothing is saved until you click Save. `price --apply` / `POST …/price-comps { apply: true }` only fill prices you haven't edited yourself. Applying is a normal edit, so an approved item goes back to `pending`. Storing a suggestion changes neither price nor status.
 - **Where:** `💡 Suggest price` per item and `💡 Suggest prices` for the session in the UI; `video-2-vinted price`, `analyze --comps`; the API endpoints below. Exports include the last suggestion.
 
-## Review UI & REST API
+## REST API
 
-`pnpm cli review` serves the built UI and a local REST API on `127.0.0.1:5174`. For UI development, `pnpm dev` runs the API (watch mode) on `:5174` and the Vite dev server on `:5173`, which proxies `/api`.
+For UI development, `pnpm dev` runs the API (watch mode) on `:5174` and the Vite dev server on `:5173`, which proxies `/api`.
 
 | Method & path | Purpose |
 |---|---|
 | `GET /api/health` | Version, configured providers, detected browser |
-| `GET /api/sessions` · `GET /api/sessions/:id` | Session summaries · full session (`photoCap` = max photos per item; `resolvedLocale` = effective domain/language/currency; items include the effective `listing`, `approvalProblems`, `taxonomy` and the last `priceComps` suggestion) |
+| `GET /api/sessions` · `GET /api/sessions/:id` | Session summaries · full session (`photoCap` = max photos per item; `progress` = pending/approved/rejected/done counts; `resolvedLocale` = effective domain/language/currency; items include the effective `listing`, `approvalProblems`, `taxonomy` and the last `priceComps` suggestion) |
 | `PATCH /api/sessions/:id` | `{ name?, locale?: { domain?, language?, currency? } }`: set the listing locale (`null` clears a field back to the domain default; unsupported language → 400) |
 | `GET /api/taxonomy?language=de` (or `?domain=vinted.de`) | Built-in taxonomy: supported languages and domains, localized categories, conditions, size systems, brands |
 | `POST /api/taxonomy/map` | `{ category?, brand?, size?, condition?, language?, domain? }` → mapping (key, localized label, confidence, method, needsReview) |
@@ -283,6 +412,11 @@ Where it shows up:
 | `POST /api/sessions/:id/export` | Export approved items (`{ itemIds?, keepStatus? }`); **400** if none are approved or any requested item isn't |
 | `POST /api/sessions/:id/list` | `{ mode: dry-run\|assisted\|draft, domain?, itemIds? }` (domain defaults to the session's); same gate. Dry-run returns the plan (with taxonomy and localized labels), browser modes return `202 { job }` |
 | `GET /api/jobs/:jobId` | Poll a browser listing job |
+| `POST /api/sessions/:id/triage` | `{ itemId, action: approve\|reject\|pending, fields? }`: one keyboard-triage step through the **same approval gate** as `PATCH` (**422 `not_approvable`** with the reasons, photo cap included) → `{ session, nextItemId, progress }` (`nextItemId` = next pending item, wrapping; `null` when none is left) |
+| `GET /api/sessions/:id/items/:itemId/frames` | Frame picker view: every candidate frame with `sharpness`, `sharpnessRank`, `sharpnessLabel` ("sharpest", "#2 of 5", "soft · …"), `originalFilename` / `processedFilename` / `activeVariant`, `isLabelCrop`, `selected` / `photoNumber`, `canSelect`, plus `cap`, `selectedCount`, `atCap`, `overCap`, `locked` |
+| `POST /api/sessions/:id/items/:itemId/frames/select` | `{ frameIds, reorder? }`: replace the photo selection in one step (swap photos at the cap); more than `photoCap` → **422 `photo_cap`**. Frames are only (de)selected / reordered, never deleted |
+| `POST /api/sessions/:id/preview` | `{ itemIds?, domain? }` → `{ preview, htmlUrl }`: [visual dry-run preview](#visual-dry-run-preview) of **approved** items (400 `no_approved_items` / `not_approved` otherwise). Read-only: no browser, no Vinted, nothing stored |
+| `GET /api/sessions/:id/preview.html` | The same preview as an HTML page (`?items=a,b&domain=vinted.de`), same gate |
 | `GET /api/sessions/:id/frames/:filename` | Frame JPGs (processed, original and label crops) |
 
 Extraction `options` accept: `minStableSec`, `motionThreshold`, `driftThreshold`, `maxFrames` (max photos per item, integer 1–20, default 5; out of range → 400 `validation_error` on ingest, batch ingest and re-extract), `sampleFps`, `candidatesPerItem`, `analysisWidth`, `sharpnessWidth`, `mergeSimilar`, `crop`, `cropMargin`, `straighten`, `maxStraightenDeg`, `normalize`, `labelCrops`, `maxLabelCrops`.
@@ -293,19 +427,24 @@ Review rules: approving requires a title, a description, a price > 0 and at leas
 
 ```
 src/
-  types/      Zod schemas + types (session, item, frame, listing draft, lister results) and normalization
-  store/      JSON workspace store (atomic temp-file + rename writes, per-session locking) + review operations
+  types/      Zod schemas + types (session, item, frame, listing draft, lister results, review views) and normalization
+  store/      JSON workspace store (atomic temp-file + rename writes, per-session locking) + review operations,
+              keyboard triage (triage.ts) and the frame picker (picker.ts)
   pipeline/   ffprobe/ffmpeg runner, motion segmentation, Laplacian sharpness, ingest, batches, re-extract,
               image analysis (detect.ts crop/skew, tone.ts normalization, labels.ts tag detection, enhance.ts)
   providers/  VisionProvider interface, fetch-based OpenAI/Anthropic/Gemini/Ollama adapters, Mock, analyze
   taxonomy/   built-in offline Vinted taxonomy (categories, brands, sizes, conditions × 9 languages) + deterministic matcher
   pricing/    PriceCompsProvider: offline reference table, optional external HTTP provider, fallback, session helpers
-  listers/    ListingAdapter interface, Export adapter, Playwright Vinted lister, runner (gate + status updates)
+  listers/    ListingAdapter interface, Export adapter, listing plan, Playwright Vinted lister with ordered fallback
+              selectors (selectors.ts), visual dry-run preview (preview.ts), local mock form (fixture-form.ts),
+              runner (gate + status updates)
   server/     Hono REST API + static UI serving (@hono/node-server)
   cli/        commander CLI
-web/          React + Vite review UI
-tests/        Vitest: real ffmpeg pipeline + photo processing, batches/re-extract, providers, REST API, listers (incl. headless-Chrome form fill),
-              taxonomy mapping, price comps (mocked fetch, never real network), locale/language API + CLI
+web/          React + Vite review UI (keyboard.ts = pure shortcut logic, FramePicker, PreviewPanel)
+tests/        Vitest: real ffmpeg pipeline + photo processing, batches/re-extract, providers, REST API, listers and selector
+              fallbacks (headless Chrome against local mock forms, never Vinted), preview, triage, frame picker, photo cap,
+              taxonomy, price comps (mocked fetch, never real network), locale API + CLI, keyboard logic, CI workflow
+.github/      GitHub Actions CI (typecheck, test, build on Node 22 / 24)
 ```
 
 Workspace layout (`.video-2-vinted/`, gitignored):
@@ -316,6 +455,8 @@ sessions/<sessionId>/frames/*.jpg     # kept frames: originals, *-proc.jpg proce
 sessions/<sessionId>/source.mp4       # only for uploaded videos (local-path ingests are referenced in place)
 batches/<batchId>.json                # multi-video batch records (per-video status and errors)
 ```
+
+Exports and previews go to `exports/` (also gitignored): `exports/<sessionId>/<NN>-<slug>/` and `exports/<sessionId>/preview/`.
 
 **Adding a marketplace or the official Vinted Pro API:** implement `ListingAdapter` (`name`, `mode`, `listItems(ctx, items)`), call `assertApproved(items)` first, and run it through `runLister()`. You get the gate, result logging and status transitions for free.
 
@@ -329,7 +470,9 @@ Please read this honestly:
 - **Your login stays yours.** You log in manually in a real browser window. Cookies live only in your local browser profile (`~/.config/video-2-vinted/browser-profile`). The tool never sees or stores your password.
 - **No scraping for data.** The taxonomy and the price reference table are built-in, hand-made data. The tool never crawls Vinted for categories or prices. If you plug in an external price-comps service, make sure it gets its data legitimately.
 - **Accuracy is your responsibility.** AI drafts can be wrong about brands, sizes, materials or flaws. Check every listing. Misdescribed items lead to disputes.
-- **Vinted's markup changes.** Form selectors are best-effort, and anything that can't be filled is flagged so you can do it by hand. If you prefer zero browser automation, use `export` and upload manually.
+- **Vinted's markup changes.** Form selectors are best-effort with [ordered fallbacks](#selector-resilience), and anything that can't be filled is reported per field so you can do it by hand. If you prefer zero browser automation, use `export` or `preview` and upload manually.
+- **CAPTCHAs and bot checks are never bypassed.** If one shows up, the filler stops, fills nothing, and tells you to take over.
+- **Previews never touch Vinted.** `preview` / the 👁 Preview button only read your local workspace. The optional `--screenshot` fills a *local mock form* (not Vinted's markup) in a throw-away headless browser with all network requests blocked.
 
 If you're unsure whether your use complies with Vinted's terms in your country, use `export` mode.
 
@@ -337,12 +480,16 @@ If you're unsure whether your use complies with Vinted's terms in your country, 
 
 ```bash
 pnpm typecheck   # backend + tests + web
-pnpm test        # Vitest (needs ffmpeg; the browser test runs if Chrome/Chromium is found)
+pnpm test        # Vitest (needs ffmpeg; the browser tests run if Chrome/Chromium is found)
 pnpm build       # dist/ (CLI + server) and dist/web/ (UI)
 pnpm dev         # API on :5174 (watch) + Vite on :5173
 ```
 
-The pipeline tests generate a synthetic video with ffmpeg on the fly: three textured "items" held still, with a short defocused stretch and fast-moving "hand" transitions. The tests assert that exactly 3 items are found and that blurred frames are never kept. The photo-processing tests render tabletop scenes with known item rotation, offset, dim lighting and a barcode-style care label. They assert crop bounds, the straightening angle (and that the result is straight), the normalization effect (brighter, same hue, no extra saturation), label-crop detection, and graceful fallbacks. Batch/re-extract tests cover per-video errors, preserved ids/drafts/edits/statuses, frozen approved items, the 409 conflict and V1 session compatibility.
+Tests never call AI providers or Vinted. The default provider is the offline mock, price-comps tests mock `fetch`, and the browser tests drive headless Chrome against **local mock forms** only. The pipeline tests generate a synthetic video with ffmpeg on the fly: three textured "items" held still, with a short defocused stretch and fast-moving "hand" transitions. The tests assert that exactly 3 items are found and that blurred frames are never kept. The photo-processing tests render tabletop scenes with known item rotation, offset, dim lighting and a barcode-style care label. They assert crop bounds, the straightening angle (and that the result is straight), the normalization effect (brighter, same hue, no extra saturation), label-crop detection, and graceful fallbacks. Batch/re-extract tests cover per-video errors, preserved ids/drafts/edits/statuses, frozen approved items, the 409 conflict and V1 session compatibility.
+
+### Continuous integration
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every push and pull request: checkout, ffmpeg from apt, pnpm 12 (`pnpm/action-setup`), Node **22 and 24**, `pnpm install --frozen-lockfile`, `pnpm typecheck`, `pnpm test`, `pnpm build` and a CLI smoke test. It needs no secrets. Node 20 isn't tested because the runtime dependencies (`hono`, `@hono/node-server`, `commander`) and Vitest 5 require Node ≥ 22.12, and Node 20 has reached end-of-life.
 
 ## License
 
