@@ -37,6 +37,14 @@ interface Props {
   catalog: TaxonomyCatalog | null;
   onSession: (s: ApiSession) => void;
   onError: (message: string) => void;
+  /** Keyboard triage: this card is the current item. */
+  focused?: boolean;
+  /** Clicking a card makes it the current item. */
+  onFocus?: (itemId: string) => void;
+  /** Reports unsaved form edits (keyboard approve refuses to skip them). */
+  onDirtyChange?: (itemId: string, dirty: boolean) => void;
+  /** Open the side-by-side frame picker. */
+  onPick?: (itemId: string) => void;
 }
 
 interface FormState {
@@ -101,7 +109,7 @@ function fmtTime(sec: number) {
   return `${m}:${s}`;
 }
 
-export function ItemCard({ sessionId, item, next, photoCap, catalog, onSession, onError }: Props) {
+export function ItemCard({ sessionId, item, next, photoCap, catalog, onSession, onError, focused = false, onFocus, onDirtyChange, onPick }: Props) {
   const [form, setForm] = useState<FormState>(() => toForm(item));
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -111,6 +119,11 @@ export function ItemCard({ sessionId, item, next, photoCap, catalog, onSession, 
     if (!dirty) setForm(toForm(item));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [item.updatedAt]);
+
+  useEffect(() => {
+    onDirtyChange?.(item.id, dirty);
+  }, [dirty, item.id, onDirtyChange]);
+  useEffect(() => () => onDirtyChange?.(item.id, false), [item.id, onDirtyChange]);
 
   const frames = useMemo(() => [...item.frames].sort((a, b) => a.order - b.order), [item.frames]);
   const byTime = useMemo(() => [...item.frames].sort((a, b) => a.timestampSec - b.timestampSec), [item.frames]);
@@ -154,7 +167,7 @@ export function ItemCard({ sessionId, item, next, photoCap, catalog, onSession, 
   const priceOrdered = Number(form.min) <= price && price <= Number(form.max);
 
   return (
-    <article className={`card status-${item.status}`}>
+    <article id={`item-${item.id}`} className={`card status-${item.status}${focused ? " focused" : ""}`} onClickCapture={() => onFocus?.(item.id)} aria-current={focused ? "true" : undefined}>
       <header className="card-head">
         <div className="card-title">
           <span className="idx">#{item.index + 1}</span>
@@ -170,6 +183,11 @@ export function ItemCard({ sessionId, item, next, photoCap, catalog, onSession, 
           {dirty && <span className="badge unsaved">unsaved</span>}
         </div>
         <div className="card-tools">
+          {onPick && (
+            <button className="btn ghost small" disabled={busy} onClick={() => onPick(item.id)} title="Side-by-side frame picker: original vs processed, sharpness ranking, keep/drop (P)">
+              🖼 Pick frames
+            </button>
+          )}
           <button
             className="btn ghost small"
             disabled={busy || locked}

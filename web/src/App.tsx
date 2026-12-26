@@ -1,5 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { api, type ApiSession, type BatchView, type Health, type ListJob, type ListerResult, type ReviewStatus, type SessionSummary, type TaxonomyCatalog } from "./api";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { api, type ApiPreview, type ApiSession, type BatchView, type Health, type ListJob, type ListerResult, type ReviewStatus, type SessionSummary, type TaxonomyCatalog } from "./api";
+import { FramePicker } from "./FramePicker";
+import { PICKER_SHORTCUTS, SHORTCUTS, resolveShortcut, splitFrameIndex, stepId, type ShortcutAction } from "./keyboard";
+import { PreviewPanel } from "./PreviewPanel";
 import { LocaleBar } from "./LocaleBar";
 import { IngestForm } from "./IngestForm";
 import { ItemCard } from "./ItemCard";
@@ -31,6 +34,16 @@ export function App() {
   const [job, setJob] = useState<ListJob | null>(null);
   const [batchView, setBatchView] = useState<BatchView | null>(null);
   const [showReextract, setShowReextract] = useState(false);
+  // Keyboard triage
+  const [focusedId, setFocusedId] = useState<string | null>(null);
+  const [showHelp, setShowHelp] = useState(false);
+  const [pickerId, setPickerId] = useState<string | null>(null);
+  const [preview, setPreview] = useState<{ preview: ApiPreview; htmlUrl: string } | null>(null);
+  const dirtyIds = useRef(new Set<string>());
+  const onDirtyChange = useCallback((id: string, dirty: boolean) => {
+    if (dirty) dirtyIds.current.add(id);
+    else dirtyIds.current.delete(id);
+  }, []);
 
   const refreshSessions = useCallback(async () => {
     const { sessions } = await api.sessions();
@@ -125,13 +138,90 @@ export function App() {
     }
   }, []);
 
+  const closePicker = useCallback(() => setPickerId(null), []);
+  const onPickerError = useCallback((msg: string) => setFeedback({ kind: "error", title: msg }), []);
+
   const counts = useMemo(() => {
     const c: Record<ReviewStatus, number> = { pending: 0, approved: 0, rejected: 0, listed: 0, exported: 0 };
     session?.items.forEach((i) => c[i.status]++);
     return c;
   }, [session]);
 
-  const visible = session?.items.filter((i) => FILTERS.find((f) => f.key === filter)!.match(i.status)) ?? [];
+  const visible = useMemo(() => session?.items.filter((i) => FILTERS.find((f) => f.key === filter)!.match(i.status)) ?? [], [session, filter]);
+  const visibleIds = useMemo(() => visible.map((i) => i.id), [visible]);
+  const current = visible.find((i) => i.id === focusedId) ?? null;
+  const progress = session?.progress ?? null;
+
+  // Keep a current item: the first pending one in view, else the first in view.
+  useEffect(() => {
+    if (focusedId && visibleIds.includes(focusedId)) return;
+    setFocusedId(visible.find((i) => i.status === "pending")?.id ?? visible[0]?.id ?? null);
+  }, [visible, visibleIds, focusedId]);
+
+  const focusItem = useCallback((id: string | null, scroll = true) => {
+    setFocusedId(id);
+    if (id && scroll) requestAnimationFrame(() => document.getElementById(`item-${id}`)?.scrollIntoView({ block: "start", behavior: "smooth" }));
+  }, []);
+
+  const onShortcut = useCallback(
+    (action: ShortcutAction) => {
+      if (action === "help") return setShowHelp((v) => !v);
+      if (action === "close") return setShowHelp(false);
+      if (action === "next" || action === "prev") return focusItem(stepId(visibleIds, focusedId, action === "next" ? 1 : -1));
+      if (!session || !current || busy) return;
+      if (action === "picker") return setPickerId(current.id);
+      if (dirtyIds.current.has(current.id) && action !== "split" && action !== "mergeNext" && action !== "mergePrev") {
+        return setFeedback({ kind: "error", title: `Item #${current.index + 1} has unsaved edits — click Save (or the ✓ Approve button, which saves and approves) first` });
+      }
+      if (action === "approve" || action === "reject" || action === "pending") {
+        return void run("triage", async () => {
+          // Same API + approval gate as the buttons; a refusal (422 not_approvable / photo_cap) is shown as the server worded it.
+          const r = await api.triage(session.id, { itemId: current.id, action });
+          onSession(r.session);
+          const verb = action === "approve" ? "✓ Approved" : action === "reject" ? "✕ Rejected" : "↺ Back to pending";
+          if (action === "pending") return setFeedback({ kind: "ok", title: `${verb} #${current.index + 1}` });
+          setFeedback({
+            kind: "ok",
+            title: `${verb} #${current.index + 1}${r.nextItemId ? "" : " — no pending items left 🎉"} · ${r.progress.approved} approved · ${r.progress.rejected} rejected · ${r.progress.pending} pending`,
+          });
+          if (r.nextItemId) focusItem(r.nextItemId);
+        });
+      }
+      if (action === "split") {
+        const at = splitFrameIndex(current.frames.length);
+        if (at === null) return setFeedback({ kind: "error", title: `Item #${current.index + 1} has only one frame — nothing to split` });
+        return void run("split", async () => {
+          const r = await api.split(session.id, current.id, { atFrameIndex: at });
+          onSession(r.session);
+          setFeedback({ kind: "ok", title: `✂ Split #${current.index + 1} into two items` });
+          focusItem(r.itemIds[0] ?? current.id, false);
+        });
+      }
+      if (action === "mergeNext" || action === "mergePrev") {
+        const idx = session.items.findIndex((i) => i.id === current.id);
+        const other = session.items[action === "mergeNext" ? idx + 1 : idx - 1];
+        if (!other) return setFeedback({ kind: "error", title: `No ${action === "mergeNext" ? "next" : "previous"} item to merge with` });
+        return void run("merge", async () => {
+          const r = await api.merge(session.id, action === "mergeNext" ? [current.id, other.id] : [other.id, current.id]);
+          onSession(r.session);
+          setFeedback({ kind: "ok", title: `⤓ Merged #${Math.min(current.index, other.index) + 1} and #${Math.max(current.index, other.index) + 1}` });
+          focusItem(action === "mergeNext" ? current.id : other.id);
+        });
+      }
+    },
+    [session, current, busy, visibleIds, focusedId, focusItem, run, onSession],
+  );
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const action = resolveShortcut(e, pickerId ? "picker" : showHelp ? "help" : "list");
+      if (!action || (action === "close" && !showHelp)) return;
+      e.preventDefault();
+      onShortcut(action);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onShortcut, pickerId, showHelp]);
 
   return (
     <div className="app">
@@ -256,6 +346,18 @@ export function App() {
               <span className="badge st-rejected">{counts.rejected} rejected</span>
               <span className="badge st-listed">{counts.listed} listed</span>
               <span className="badge st-exported">{counts.exported} exported</span>
+              {progress && progress.total > 0 && (
+                <span className="progress" title={`${progress.triaged} of ${progress.total} items triaged (approved, rejected, listed or exported)`} aria-label="Review progress">
+                  <span className="bar">
+                    <span className="pseg ok" style={{ width: `${(100 * progress.approved) / progress.total}%` }} />
+                    <span className="pseg bad" style={{ width: `${(100 * progress.rejected) / progress.total}%` }} />
+                    <span className="pseg done" style={{ width: `${(100 * progress.done) / progress.total}%` }} />
+                  </span>
+                  <small>
+                    {progress.triaged}/{progress.total} triaged
+                  </small>
+                </span>
+              )}
             </div>
             <div className="actions">
               <div className="group">
@@ -323,6 +425,18 @@ export function App() {
               >
                 {busy === "export" ? "Exporting…" : `⬇ Export approved (${counts.approved})`}
               </button>
+              <button
+                className="btn"
+                disabled={!!busy || counts.approved === 0}
+                title={counts.approved === 0 ? "Approve items first" : "Visual dry-run: exactly what would be filled into the Vinted form. No browser, nothing sent to Vinted"}
+                onClick={() =>
+                  run("preview", async () => {
+                    setPreview(await api.preview(session.id, { domain: session.resolvedLocale.domain }));
+                  })
+                }
+              >
+                {busy === "preview" ? "Preparing…" : `👁 Preview (${counts.approved})`}
+              </button>
               <div className="group">
                 <select value={listMode} onChange={(e) => setListMode(e.target.value as typeof listMode)} aria-label="List mode">
                   <option value="dry-run">Dry-run (plan only)</option>
@@ -380,6 +494,17 @@ export function App() {
             </span>
           </nav>
 
+          <p className="hints" aria-label="Keyboard shortcuts">
+            ⌨ <kbd>A</kbd> approve · <kbd>R</kbd> reject · <kbd>S</kbd> split · <kbd>M</kbd> merge next (<kbd>⇧M</kbd> previous) · <kbd>←</kbd>/<kbd>→</kbd> or <kbd>J</kbd>/<kbd>K</kbd> move ·{" "}
+            <kbd>P</kbd> frame picker ·{" "}
+            <button className="link" onClick={() => setShowHelp(true)}>
+              <kbd>?</kbd> all shortcuts
+            </button>
+            {current && <span className="muted"> · current: #{current.index + 1}</span>}
+          </p>
+
+          {preview && <PreviewPanel preview={preview.preview} htmlUrl={preview.htmlUrl} onClose={() => setPreview(null)} />}
+
           <datalist id="v2v-categories">
             {catalog?.categories.filter((c) => c.depth > 1).map((c) => <option key={c.key} value={c.label} />)}
           </datalist>
@@ -401,11 +526,59 @@ export function App() {
                   catalog={catalog}
                   onSession={onSession}
                   onError={(msg) => setFeedback({ kind: "error", title: msg })}
+                  focused={item.id === focusedId}
+                  onFocus={(id) => focusedId !== id && focusItem(id, false)}
+                  onDirtyChange={onDirtyChange}
+                  onPick={setPickerId}
                 />
               );
             })}
           </main>
+
+          {pickerId && session.items.some((i) => i.id === pickerId) && (
+            <FramePicker
+              sessionId={session.id}
+              itemId={pickerId}
+              title={`#${session.items.find((i) => i.id === pickerId)!.index + 1} ${session.items.find((i) => i.id === pickerId)!.listing?.title ?? ""}`}
+              onClose={closePicker}
+              onSession={onSession}
+              onError={onPickerError}
+            />
+          )}
         </>
+      )}
+
+      {showHelp && (
+        <div className="overlay" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts" onClick={(e) => e.target === e.currentTarget && setShowHelp(false)}>
+          <div className="help">
+            <header className="picker-head">
+              <h2>⌨ Keyboard shortcuts</h2>
+              <button className="btn ghost small" onClick={() => setShowHelp(false)} aria-label="Close help">
+                ✕ Esc
+              </button>
+            </header>
+            <p className="muted">Shortcuts never fire while you type in a field, and Ctrl/⌘/Alt combinations are left to the browser.</p>
+            <table className="shortcuts">
+              <tbody>
+                {SHORTCUTS.map((s) => (
+                  <tr key={s.action}>
+                    <td>{s.keys.map((k) => <kbd key={k}>{k}</kbd>)}</td>
+                    <td>{s.action}</td>
+                  </tr>
+                ))}
+                <tr>
+                  <th colSpan={2}>Frame picker</th>
+                </tr>
+                {PICKER_SHORTCUTS.map((s) => (
+                  <tr key={s.action}>
+                    <td>{s.keys.map((k) => <kbd key={k}>{k}</kbd>)}</td>
+                    <td>{s.action}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
       )}
 
       {!session && !showIngest && <p className="empty">Pick a session or ingest a new video to get started.</p>}

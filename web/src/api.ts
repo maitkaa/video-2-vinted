@@ -1,7 +1,7 @@
-import type { Batch, ExtractOptions, Item, ListerResult, ListingDraft, ListingEdits, PriceSuggestion, ResolvedLocale, Session, SessionSummary } from "../../src/types/index.js";
+import type { Batch, ExtractOptions, FramePickerView, Item, ListerResult, ListingDraft, ListingEdits, PickerCandidate, PriceSuggestion, ResolvedLocale, Session, SessionSummary, TriageProgress } from "../../src/types/index.js";
 import type { ListingTaxonomy, TaxonomyCatalog, TaxonomyMatch } from "../../src/taxonomy/map.js";
 
-export type { Batch, ExtractOptions, ListerResult, ListingDraft, ListingEdits, ListingTaxonomy, PriceSuggestion, ResolvedLocale, SessionSummary, TaxonomyCatalog, TaxonomyMatch };
+export type { Batch, ExtractOptions, FramePickerView, PickerCandidate, TriageProgress, ListerResult, ListingDraft, ListingEdits, ListingTaxonomy, PriceSuggestion, ResolvedLocale, SessionSummary, TaxonomyCatalog, TaxonomyMatch };
 import type { Condition } from "../../src/types/index.js";
 export type { BatchEntry, Condition, Frame, FrameProcessing, ReviewStatus } from "../../src/types/index.js";
 
@@ -19,7 +19,26 @@ export const VINTED_LIMITS = { titleMaxLength: 100, descriptionMaxLength: 2000 }
 /** `taxonomy` = best-effort mapping onto the built-in Vinted taxonomy, labelled in the session's language. */
 export type ApiItem = Item & { listing: ListingDraft | null; listingError: string | null; approvalProblems: string[]; taxonomy: ListingTaxonomy | null };
 /** `photoCap` = max photos per item (`options.maxFrames`): the most listing photos an item may have selected. */
-export type ApiSession = Omit<Session, "items"> & { items: ApiItem[]; photoCap: number; resolvedLocale: ResolvedLocale };
+export type ApiSession = Omit<Session, "items"> & { items: ApiItem[]; photoCap: number; resolvedLocale: ResolvedLocale; progress: TriageProgress };
+
+/** Dry-run preview (subset of src/listers/preview.ts ListingPreview; photos carry a local API `url`). */
+export interface ApiPreview {
+  sessionId: string;
+  domain: string;
+  language: string;
+  formUrl: string;
+  disclaimer: string;
+  items: Array<{
+    itemId: string;
+    index: number;
+    title: string;
+    ready: boolean;
+    photos: Array<{ n: number; filename: string; exists: boolean; url: string }>;
+    fields: Array<{ field: string; label: string; value: string | null; how: string; note: string | null; needsReview: boolean }>;
+    manualSteps: string[];
+    warnings: string[];
+  }>;
+}
 
 /** Mirrors LISTING_LANGUAGES in src/types/locale.ts. */
 export const LISTING_LANGUAGES = ["en", "en-GB", "lt", "et", "de", "fr", "it", "es", "pl"] as const;
@@ -124,5 +143,11 @@ export const api = {
     request<{ session: ApiSession; suggestion: PriceSuggestion }>("POST", `${s(id)}/items/${encodeURIComponent(itemId)}/price-comps`, {}),
   sessionPriceComps: (id: string, body: { itemIds?: string[]; apply?: boolean } = {}) =>
     request<{ session: ApiSession; suggestions: Array<{ itemId: string; suggestion: PriceSuggestion | null; applied: boolean; note?: string }> }>("POST", `${s(id)}/price-comps`, body),
+  triage: (id: string, body: { itemId: string; action: "approve" | "reject" | "pending"; fields?: Record<string, unknown> }) =>
+    request<{ session: ApiSession; itemId: string; nextItemId: string | null; progress: TriageProgress }>("POST", `${s(id)}/triage`, body),
+  picker: (id: string, itemId: string) => request<{ picker: FramePickerView }>("GET", `${s(id)}/items/${encodeURIComponent(itemId)}/frames`),
+  selectFrames: (id: string, itemId: string, body: { frameIds: string[]; reorder?: boolean }) =>
+    request<{ session: ApiSession; picker: FramePickerView }>("POST", `${s(id)}/items/${encodeURIComponent(itemId)}/frames/select`, body),
+  preview: (id: string, body: { itemIds?: string[]; domain?: string } = {}) => request<{ preview: ApiPreview; htmlUrl: string }>("POST", `${s(id)}/preview`, body),
   frameUrl: (id: string, filename: string) => `${s(id)}/frames/${encodeURIComponent(filename)}`,
 };
