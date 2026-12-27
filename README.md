@@ -1,9 +1,8 @@
 # video-2-vinted
 
-<!-- CI badge: once this repository is published, uncomment and replace OWNER/REPO:
-[![CI](https://github.com/OWNER/REPO/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/REPO/actions/workflows/ci.yml)
--->
-> **CI:** a GitHub Actions workflow ships in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (typecheck, tests, build on Node 22 and 24). There is no public repository URL yet, so there is no badge; see the comment at the top of this file.
+[![CI](https://github.com/maitkaa/video-2-vinted/actions/workflows/ci.yml/badge.svg)](https://github.com/maitkaa/video-2-vinted/actions/workflows/ci.yml)
+
+> **Work in progress:** This project is under active development and is still being tested with real videos and Vinted listings. Expect rough edges and breaking changes.
 
 **Film your stuff once. Review. Approve. List.**
 
