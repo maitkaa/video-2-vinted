@@ -34,7 +34,8 @@ export async function runLister(store: WorkspaceStore, sessionId: string, adapte
       item.results.push(r.status === "planned" ? r : { ...r, plan: undefined });
       if (item.results.length > 50) item.results.splice(0, item.results.length - 50);
       if (r.ok && r.status === "exported" && !opts.keepStatus) item.status = "exported";
-      if (r.ok && r.status === "submitted_by_user") item.status = "listed";
+      // Browser listers only report these after a verified success signal (and already marked the item listed).
+      if (r.ok && (r.status === "submitted_by_user" || r.status === "submitted_auto")) item.status = "listed";
       item.updatedAt = nowIso();
     }
     const ok = results.filter((r) => r.ok).length;

@@ -151,6 +151,10 @@ export const LISTER_RESULT_STATUSES = [
   "filled",
   "draft_saved",
   "submitted_by_user",
+  /** Upload clicked by the tool (after explicit approval in the UI, or --auto-submit) and success verified. */
+  "submitted_auto",
+  /** Outcome unknown (e.g. Upload clicked but no success signal): resolve it in the listing queue. */
+  "uncertain",
   "skipped",
   "exported",
   "refused",

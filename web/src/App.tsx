@@ -3,6 +3,7 @@ import { api, type ApiPreview, type ApiSession, type BatchView, type Health, typ
 import { FramePicker } from "./FramePicker";
 import { PICKER_SHORTCUTS, SHORTCUTS, resolveShortcut, splitFrameIndex, stepId, type ShortcutAction } from "./keyboard";
 import { PreviewPanel } from "./PreviewPanel";
+import { PacingPanel } from "./PacingPanel";
 import { LocaleBar } from "./LocaleBar";
 import { IngestForm } from "./IngestForm";
 import { ItemCard } from "./ItemCard";
@@ -126,6 +127,8 @@ export function App() {
     },
     [refreshSessions],
   );
+
+  const onPacingError = useCallback((message: string) => setFeedback({ kind: "error", title: message }), []);
 
   const run = useCallback(async (label: string, fn: () => Promise<void>) => {
     setBusy(label);
@@ -332,9 +335,13 @@ export function App() {
 
       {job?.status === "running" && (
         <section className="feedback info">
-          <strong>Browser listing in progress ({job.mode})…</strong> Review each filled form in the browser window and click Upload yourself.
+          <strong>Browser listing in progress ({job.mode}, paced)…</strong> Each filled form waits for you: click Upload in the browser yourself, or approve it below.
           <pre className="log">{job.log.join("\n")}</pre>
         </section>
+      )}
+
+      {session && (
+        <PacingPanel session={session} jobRunning={job?.status === "running"} onSession={onSession} onError={onPacingError} />
       )}
 
       {session && (
@@ -451,7 +458,7 @@ export function App() {
                       const r = await api.list(session.id, { mode: listMode, domain: session.resolvedLocale.domain });
                       if (r.job) {
                         setJob(r.job);
-                        setFeedback({ kind: "info", title: "Browser opened — fill-in is running. Nothing is submitted without you." });
+                        setFeedback({ kind: "info", title: "Browser opened — paced fill-in is running. Nothing is submitted without you; watch the Safe pacing panel." });
                       } else {
                         if (r.session) onSession(r.session);
                         setFeedback({ kind: r.results?.every((x) => x.ok) ? "ok" : "error", title: "Dry-run plan", results: r.results });

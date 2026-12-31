@@ -2,7 +2,7 @@ import type { Batch, ExtractOptions, FramePickerView, Item, ListerResult, Listin
 import type { ListingTaxonomy, TaxonomyCatalog, TaxonomyMatch } from "../../src/taxonomy/map.js";
 
 export type { Batch, ExtractOptions, FramePickerView, PickerCandidate, TriageProgress, ListerResult, ListingDraft, ListingEdits, ListingTaxonomy, PriceSuggestion, ResolvedLocale, SessionSummary, TaxonomyCatalog, TaxonomyMatch };
-import type { Condition } from "../../src/types/index.js";
+import type { Condition, ListingQueueData, PacingConfig, PacingStatus, QueueEntry, QueueResolution, QueueState } from "../../src/types/index.js";
 export type { BatchEntry, Condition, Frame, FrameProcessing, ReviewStatus } from "../../src/types/index.js";
 
 // Runtime constants mirrored from src/types (type-checked against them) so zod stays out of the UI bundle.
@@ -68,7 +68,34 @@ export interface ListJob {
   log: string[];
   results: ListerResult[];
   error: string | null;
+  pacing?: PacingStatus;
 }
+
+export type { ListingQueueData, PacingConfig, PacingStatus, QueueEntry, QueueResolution, QueueState };
+
+export interface ListingStatusView {
+  status: PacingStatus;
+  jobId: string | null;
+  running: boolean;
+  awaitingDecisionFor: string | null;
+  waitingForHandover: boolean;
+}
+
+export interface PacingConfigView {
+  config: PacingConfig;
+  /** What is stored in <dataDir>/pacing.json (partial). */
+  stored?: Record<string, unknown>;
+  defaults: PacingConfig;
+  limits: {
+    stepDelaySec: { floor: number; ceiling: number };
+    listingGapSec: { floor: number; ceiling: number };
+    sessionCap: { min: number; max: number };
+    dailyCap: { min: number; max: number };
+  };
+  file: string;
+}
+
+export type ListingDecision = "approve" | "clicked" | "skip" | "stop";
 
 export interface ReextractResult {
   session: ApiSession;
@@ -150,4 +177,14 @@ export const api = {
     request<{ session: ApiSession; picker: FramePickerView }>("POST", `${s(id)}/items/${encodeURIComponent(itemId)}/frames/select`, body),
   preview: (id: string, body: { itemIds?: string[]; domain?: string } = {}) => request<{ preview: ApiPreview; htmlUrl: string }>("POST", `${s(id)}/preview`, body),
   frameUrl: (id: string, filename: string) => `${s(id)}/frames/${encodeURIComponent(filename)}`,
+  // Safe pacing
+  listingStatus: () => request<ListingStatusView>("GET", "/api/listing/status"),
+  stopListing: () => request<{ status: PacingStatus }>("POST", "/api/listing/stop", {}),
+  resumeListing: () => request<{ status: PacingStatus }>("POST", "/api/listing/resume", {}),
+  decideListing: (itemId: string, decision: ListingDecision) => request<{ status: PacingStatus }>("POST", "/api/listing/decision", { itemId, decision }),
+  pacingConfig: () => request<PacingConfigView>("GET", "/api/pacing/config"),
+  savePacingConfig: (config: Record<string, unknown>, replace = false) => request<PacingConfigView>("PUT", "/api/pacing/config", { config, replace }),
+  queue: (id: string) => request<{ queue: ListingQueueData; recovered?: string[] }>("GET", `${s(id)}/queue`),
+  resolveQueue: (id: string, itemId: string, resolution: QueueResolution) =>
+    request<{ entry: QueueEntry; queue: ListingQueueData; session: ApiSession }>("POST", `${s(id)}/queue/${encodeURIComponent(itemId)}/resolve`, { resolution }),
 };

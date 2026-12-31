@@ -14,13 +14,20 @@ import { reextractSession } from "../pipeline/reextract.js";
 import { analyzeSession, AnalyzeScopeSchema, applySessionLocale, explicitLocale } from "../providers/analyze.js";
 import { createProvider, PROVIDER_NAMES } from "../providers/factory.js";
 import { ExportAdapter } from "../listers/export.js";
-import { VINTED_LIST_MODES, VintedPlaywrightLister, loginInteractive, type ConfirmFn, type VintedListMode } from "../listers/vinted.js";
+import { VINTED_LIST_MODES, VintedPlaywrightLister, loginInteractive, type VintedListMode } from "../listers/vinted.js";
+import { ListingRunController } from "../listers/controller.js";
+import { PacingLedger, loadPacingConfig, pendingWait, mergeDeep, pacingConfigPath, readPacingConfigFile, savePacingConfig } from "../listers/pacing.js";
+import { ListingQueue, acquireListingLock, loadQueueForReview } from "../listers/queue.js";
 import { runLister } from "../listers/run.js";
 import { buildListingPreview, defaultPreviewDir, writeListingPreview } from "../listers/preview.js";
 import { screenshotPreviewForms } from "../listers/fixture-form.js";
 import { startServer } from "../server/index.js";
 import {
   DEFAULT_MAX_PHOTOS_PER_ITEM,
+  DEFAULT_PACING_CONFIG,
+  PACING_LIMITS,
+  QueueResolutionSchema,
+  type PacingConfig,
   ExtractOptionsOverridesSchema,
   LISTING_LANGUAGES,
   MAX_PHOTOS_PER_ITEM_LIMIT,
@@ -334,14 +341,128 @@ program
     process.exit(0);
   });
 
-const terminalConfirm: ConfirmFn = async (plan) => {
-  const answer = (await ask(`  Item ${plan.index + 1} "${plan.fields.title}": [Enter] I clicked Upload · [s] skip · [q] stop › `)).toLowerCase();
-  return answer === "q" ? "abort" : answer === "s" ? "skip" : "submitted";
+/** Ask on the terminal; resolves null if `signal` aborts first (answered elsewhere). Ctrl+C calls `onInterrupt`. */
+async function askAbortable(question: string, signal: AbortSignal, onInterrupt: () => void): Promise<string | null> {
+  if (signal.aborted) return null;
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  rl.on("SIGINT", () => {
+    rl.close();
+    onInterrupt();
+  });
+  try {
+    return (await rl.question(question, { signal })).trim();
+  } catch {
+    return null;
+  } finally {
+    rl.close();
+  }
+}
+
+/** "0.6-2.5" / "0.6..2.5" / "1.5" (seconds) → { min, max }. */
+const secRange = (name: string) => (value: string) => {
+  const m = value.trim().match(/^(\d+(?:\.\d+)?)\s*(?:(?:-|\.\.|–)\s*(\d+(?:\.\d+)?))?$/);
+  if (!m) throw new InvalidArgumentError(`${name} must be seconds like 0.6-2.5 or 90`);
+  const min = Number(m[1]);
+  const max = m[2] === undefined ? min : Number(m[2]);
+  if (min > max) throw new InvalidArgumentError(`${name}: min must be ≤ max`);
+  return { min, max };
 };
 
-program
+interface PacingFlags {
+  stepDelay?: { min: number; max: number };
+  listingGap?: { min: number; max: number };
+  sessionCap?: number;
+  dailyCap?: number;
+  maxFailures?: number;
+  backoffBase?: number;
+  backoffMax?: number;
+  backoffFactor?: number;
+  backoffJitter?: number;
+  confirmTimeout?: number;
+  handoverTimeout?: number;
+  responseChecks?: boolean;
+}
+
+/** CLI flags → partial pacing config layer (only what was passed). */
+function pacingOverridesFrom(o: PacingFlags): Record<string, unknown> {
+  const backoff = {
+    ...(o.backoffBase !== undefined ? { baseSec: o.backoffBase } : {}),
+    ...(o.backoffMax !== undefined ? { maxSec: o.backoffMax } : {}),
+    ...(o.backoffFactor !== undefined ? { factor: o.backoffFactor } : {}),
+    ...(o.backoffJitter !== undefined ? { jitter: o.backoffJitter } : {}),
+    ...(o.maxFailures !== undefined ? { maxConsecutiveFailures: o.maxFailures } : {}),
+  };
+  return {
+    ...(o.stepDelay ? { stepDelaySec: o.stepDelay } : {}),
+    ...(o.listingGap ? { listingGapSec: o.listingGap } : {}),
+    ...(o.sessionCap !== undefined ? { sessionCap: o.sessionCap } : {}),
+    ...(o.dailyCap !== undefined ? { dailyCap: o.dailyCap } : {}),
+    ...(o.confirmTimeout !== undefined ? { confirmTimeoutMin: o.confirmTimeout } : {}),
+    ...(o.handoverTimeout !== undefined ? { handoverTimeoutMin: o.handoverTimeout } : {}),
+    ...(Object.keys(backoff).length ? { backoff } : {}),
+    ...(o.responseChecks === false ? { detection: { responses: false } } : {}),
+  };
+}
+
+function addPacingOptions(cmd: Command): Command {
+  return cmd
+    .option("--step-delay <sec>", `random delay between form steps, e.g. 0.6-2.5 (default ${DEFAULT_PACING_CONFIG.stepDelaySec.min}-${DEFAULT_PACING_CONFIG.stepDelaySec.max}; min ${PACING_LIMITS.stepDelaySec.floor})`, secRange("--step-delay"))
+    .option("--listing-gap <sec>", `random gap between listings, e.g. 60-180 (default ${DEFAULT_PACING_CONFIG.listingGapSec.min}-${DEFAULT_PACING_CONFIG.listingGapSec.max}; min ${PACING_LIMITS.listingGapSec.floor})`, secRange("--listing-gap"))
+    .option("--session-cap <n>", `max listings in this run (default ${DEFAULT_PACING_CONFIG.sessionCap})`, intIn("--session-cap", PACING_LIMITS.sessionCap.min, PACING_LIMITS.sessionCap.max))
+    .option("--daily-cap <n>", `max listings per day, persisted (default ${DEFAULT_PACING_CONFIG.dailyCap})`, intIn("--daily-cap", PACING_LIMITS.dailyCap.min, PACING_LIMITS.dailyCap.max))
+    .option("--max-failures <n>", `stop after n consecutive failures (default ${DEFAULT_PACING_CONFIG.backoff.maxConsecutiveFailures})`, intIn("--max-failures", 1, 20))
+    .option("--backoff-base <sec>", `first backoff wait (default ${DEFAULT_PACING_CONFIG.backoff.baseSec})`, num("--backoff-base"))
+    .option("--backoff-max <sec>", `longest backoff wait (default ${DEFAULT_PACING_CONFIG.backoff.maxSec})`, num("--backoff-max"))
+    .option("--backoff-factor <x>", `backoff multiplier per failure (default ${DEFAULT_PACING_CONFIG.backoff.factor})`, num("--backoff-factor"))
+    .option("--backoff-jitter <0..1>", `± random jitter of each backoff (default ${DEFAULT_PACING_CONFIG.backoff.jitter})`, num("--backoff-jitter"))
+    .option("--confirm-timeout <min>", `skip a filled listing nobody confirmed after this long (default ${DEFAULT_PACING_CONFIG.confirmTimeoutMin})`, num("--confirm-timeout"))
+    .option("--handover-timeout <min>", `stop if a CAPTCHA/verification isn't handled within this long (default ${DEFAULT_PACING_CONFIG.handoverTimeoutMin})`, num("--handover-timeout"))
+    .option("--no-response-checks", "don't back off on first-party HTTP 403/429/5xx responses (page-text and challenge detection stay on)")
+    .option("--pacing-config <file>", "extra JSON pacing config layered over <data-dir>/pacing.json (flags still win)");
+}
+
+const fmtWait = (ms: number) => (ms >= 90_000 ? `${Math.round(ms / 60_000)} min` : `${Math.max(1, Math.round(ms / 1000))} s`);
+
+/** Terminal side of a run: prints waits / status, answers hand-offs and per-listing confirmations, Ctrl+C = stop. */
+function attachTerminal(controller: ListingRunController): () => void {
+  let lastKey = "";
+  const interrupt = () => {
+    if (!controller.stop("Stopped (Ctrl+C)")) process.exit(130);
+    console.log("\n⏹  Stopping — saving the queue (press Ctrl+C again to quit immediately)…");
+  };
+  controller.on("status", (st) => {
+    const key = `${st.state}|${st.waitReason ?? ""}|${st.nextActionAt ?? ""}`;
+    if (key === lastKey) return;
+    lastKey = key;
+    if ((st.state === "waiting" || st.state === "backoff") && st.nextActionAt) {
+      const ms = Date.parse(st.nextActionAt) - Date.parse(st.now);
+      console.log(`  ${st.state === "backoff" ? "↻" : "⏳"} ${st.state === "backoff" ? "Backing off" : "Waiting"} ${fmtWait(ms)}: ${st.waitReason}  (today ${st.todayCount}/${st.dailyCap}, this run ${st.sessionCount}/${st.sessionCap})`);
+    }
+  });
+  controller.on("handover", (req) => {
+    console.log(`\n  ⚠  ${req.message}`);
+    void askAbortable("  Press [Enter] once you've handled it in the browser · [q] stop › ", req.signal, interrupt).then((a) => {
+      if (a === null) return;
+      if (a.toLowerCase() === "q") controller.stop("Stopped by user");
+      else controller.resume();
+    });
+  });
+  controller.on("decision", (req) => {
+    const options = `[Enter] I clicked Upload${req.canApprove ? " · [u] click Upload for me" : ""} · [s] skip · [q] stop`;
+    void askAbortable(`  "${req.title}": ${options} › `, req.signal, interrupt).then((a) => {
+      if (a === null) return;
+      const k = a.toLowerCase();
+      controller.decide(req.itemId, k === "q" ? "stop" : k === "s" ? "skip" : k === "u" && req.canApprove ? "approve" : "clicked");
+    });
+  });
+  process.on("SIGINT", interrupt);
+  return () => process.off("SIGINT", interrupt);
+}
+
+addPacingOptions(
+  program
   .command("list")
-  .description("List APPROVED items on Vinted (assisted: fills the form, you click Upload)")
+  .description("List APPROVED items on Vinted (assisted: fills the form, paced; you confirm each listing)")
   .option("-s, --session <id>", "session id (default: latest)")
   .addOption(new Option("--mode <mode>", "listing mode").choices([...VINTED_LIST_MODES]).default("assisted"))
   .option("--domain <url>", "Vinted domain (default: $VINTED_DOMAIN or https://www.vinted.com)")
@@ -351,16 +472,38 @@ program
   .option("--preview", "with --mode dry-run: also write a visual preview (preview.html + preview.json); never opens Vinted")
   .option("--out <dir>", "with --preview: output directory (default: exports/<sessionId>/preview)")
   .option("--json", "print results as JSON")
-  .action(async (o) => {
+  .option(
+    "--auto-submit",
+    "assisted mode: click Upload WITHOUT asking per listing (off by default; still paced, capped, backed off, and still stops for every CAPTCHA/verification). Vinted's terms discourage automation",
+  ),
+).action(async (o) => {
     const s = store();
     const id = await s.resolveSessionId(o.session);
     const mode = o.mode as VintedListMode;
     if (o.preview && mode !== "dry-run") throw new AppError("--preview only works with --mode dry-run (a preview never opens a browser)");
+    if (o.autoSubmit && mode !== "assisted") throw new AppError("--auto-submit only works with --mode assisted");
     const session = await s.get(id);
     const items = selectApprovedItems(session, o.items);
+    const extraLayer = o.pacingConfig ? await readPacingConfigFile(o.pacingConfig) : {};
+    if (o.pacingConfig && Object.keys(extraLayer).length === 0) throw new AppError(`Pacing config ${o.pacingConfig} is missing or empty`);
+    const overrides = mergeDeep<Record<string, unknown>>({}, extraLayer, pacingOverridesFrom(o));
+    const pacing = await loadPacingConfig(s.dataDir, overrides);
     console.log(`${mode === "dry-run" ? "Planning" : "Listing"} ${items.length} approved item(s) from ${id} (${mode})…`);
-    const adapter = new VintedPlaywrightLister({ mode, domain: o.domain ?? session.locale?.domain, profileDir: o.profileDir, executablePath: o.browser, confirm: terminalConfirm });
-    const out = await runLister(s, id, adapter, { itemIds: o.items, log: (m) => console.log(m) });
+    const controller = new ListingRunController({ sessionId: id, mode });
+    let detach = () => undefined as void;
+    if (mode !== "dry-run") {
+      console.log(
+        `  Pacing: ${pacing.stepDelaySec.min}–${pacing.stepDelaySec.max} s between steps, ${pacing.listingGapSec.min}–${pacing.listingGapSec.max} s between listings, ` +
+          `cap ${pacing.sessionCap}/run and ${pacing.dailyCap}/day (today so far: ${await new PacingLedger(s.dataDir).count(Date.now())}), stop after ${pacing.backoff.maxConsecutiveFailures} failures in a row.`,
+      );
+      if (o.autoSubmit) console.log("  ⚠  --auto-submit: Upload is clicked without asking per listing. Vinted's terms discourage automation; you are responsible for what is posted.");
+      else if (mode === "assisted") console.log("  Each filled listing waits for you: click Upload in the browser (or press [u] here to have it clicked).");
+      detach = attachTerminal(controller);
+    }
+    const adapter = new VintedPlaywrightLister({ mode, domain: o.domain ?? session.locale?.domain, profileDir: o.profileDir, executablePath: o.browser, controller, pacing, autoSubmit: !!o.autoSubmit });
+    const out = await runLister(s, id, adapter, { itemIds: o.items, log: (m) => console.log(m) }).finally(() => detach());
+    const final = controller.status();
+    if (mode !== "dry-run" && final.stopReason) console.log(`⏹  ${final.stopReason}`);
     if (o.json) console.log(JSON.stringify(out.results, null, 2));
     else
       for (const r of out.results) {
@@ -382,6 +525,99 @@ program
     }
     if (out.results.some((r) => !r.ok)) process.exitCode = 1;
     if (mode !== "dry-run") process.exit(process.exitCode ?? 0);
+  });
+
+/** `a.b.c=value` → { a: { b: { c: value } } } (value parsed as JSON when possible, else kept as a string). */
+function setterLayer(assignments: readonly string[]): Record<string, unknown> {
+  const layer: Record<string, unknown> = {};
+  for (const a of assignments) {
+    const eq = a.indexOf("=");
+    if (eq <= 0) throw new AppError(`--set expects key=value, got "${a}"`);
+    const keys = a.slice(0, eq).trim().split(".");
+    const raw = a.slice(eq + 1).trim();
+    let value: unknown = raw;
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      // plain string
+    }
+    let node = layer;
+    for (const k of keys.slice(0, -1)) node = (node[k] = (node[k] as Record<string, unknown> | undefined) ?? {}) as Record<string, unknown>;
+    node[keys.at(-1)!] = value;
+  }
+  return layer;
+}
+
+program
+  .command("pacing")
+  .description("Show or change the safe-pacing settings used by browser listing runs (stored in <data-dir>/pacing.json)")
+  .option("--set <key=value...>", "set values, e.g. dailyCap=30 stepDelaySec.min=1 backoff.baseSec=120 'detection.rateLimitTexts=[\"too many\"]'")
+  .option("--reset", "forget all stored settings (back to the built-in defaults)")
+  .option("--json", "print JSON")
+  .action(async (o: { set?: string[]; reset?: boolean; json?: boolean }) => {
+    const s = store();
+    let config: PacingConfig;
+    if (o.reset) config = await savePacingConfig(s.dataDir, {}, { replace: true });
+    if (o.set?.length) config = await savePacingConfig(s.dataDir, setterLayer(o.set));
+    config ??= await loadPacingConfig(s.dataDir);
+    const ledger = new PacingLedger(s.dataDir);
+    const today = await ledger.count(Date.now());
+    const next = await ledger.nextAllowed();
+    const pending = pendingWait(next, Date.now());
+    if (o.json) return console.log(JSON.stringify({ config, todayCount: today, nextAllowed: next, file: pacingConfigPath(s.dataDir) }, null, 2));
+    console.log(`Safe pacing (${pacingConfigPath(s.dataDir)}${o.reset ? ", reset" : ""}${o.set?.length ? ", updated" : ""}):`);
+    console.log(`  step delay      ${config.stepDelaySec.min}–${config.stepDelaySec.max} s`);
+    console.log(`  listing gap     ${config.listingGapSec.min}–${config.listingGapSec.max} s`);
+    console.log(`  caps            ${config.sessionCap} per run, ${config.dailyCap} per day (today: ${today})`);
+    console.log(`  backoff         ${config.backoff.baseSec} s × ${config.backoff.factor}^n, max ${config.backoff.maxSec} s, ±${Math.round(config.backoff.jitter * 100)} % jitter; stop after ${config.backoff.maxConsecutiveFailures} failures in a row`);
+    console.log(`  timeouts        confirm ${config.confirmTimeoutMin} min, handover ${config.handoverTimeoutMin} min, verify after Upload ${config.submitVerifySec} s`);
+    console.log(`  detection       responses ${config.detection.responses ? `on (${config.detection.statusCodes.join(", ")}${config.detection.serverErrors ? ", 5xx" : ""})` : "off"}; ${config.detection.rateLimitTexts.length} rate-limit texts, ${config.detection.captchaSelectors.length} CAPTCHA selectors, ${config.detection.verificationTexts.length} verification texts`);
+    if (pending) console.log(`  next listing    not before ${new Date(pending.until).toLocaleString()} (${pending.reason}); every run honours this wait`);
+    console.log("  (see --json for every detection pattern; change with --set, the review UI settings, or flags on `list`)");
+  });
+
+program
+  .command("queue")
+  .description("Show the persistent listing queue of a session, and resolve uncertain items")
+  .option("-s, --session <id>", "session id (default: latest)")
+  .option("--resolve <itemId=listed|not-listed...>", "resolve entries: listed (it IS on Vinted) or not-listed (list it again on the next run)")
+  .option("--json", "print JSON")
+  .action(async (o: { session?: string; resolve?: string[]; json?: boolean }) => {
+    const s = store();
+    const id = await s.resolveSessionId(o.session);
+    if (o.resolve?.length) {
+      const lock = await acquireListingLock(s.dataDir, id);
+      try {
+        const queue = await ListingQueue.load(s, id);
+        for (const rid of await queue.recover()) console.log(`⚠ ${rid}: left in flight by an interrupted run → uncertain`);
+        for (const r of o.resolve) {
+          const [itemId, resolution] = r.split("=").map((x) => x.trim());
+          const parsed = QueueResolutionSchema.safeParse(resolution);
+          if (!itemId || !parsed.success) throw new AppError(`--resolve expects <itemId>=listed|not-listed, got "${r}"`);
+          await s.get(id).then((x) => {
+            if (!x.items.some((i) => i.id === itemId)) throw new AppError(`Item not found: ${itemId}`, 404, "not_found");
+          });
+          await queue.resolve(itemId, parsed.data);
+          if (parsed.data === "listed")
+            await s.update(id, (x) => {
+              const it = x.items.find((i) => i.id === itemId)!;
+              if (it.status === "approved") it.status = "listed";
+            });
+          console.log(`✔ ${itemId} → ${parsed.data}`);
+        }
+      } finally {
+        await lock.release();
+      }
+    }
+    // Entries left in flight by a crashed run become "uncertain" (resolvable) here when no run is active.
+    const { queue, recovered } = await loadQueueForReview(s, id);
+    if (o.json) return console.log(JSON.stringify(queue.snapshot(), null, 2));
+    for (const rid of recovered) console.log(`⚠ ${rid}: left in flight by an interrupted run → marked uncertain`);
+    const entries = queue.entries();
+    if (!entries.length) return console.log(`Listing queue of ${id} is empty (nothing was listed with a browser run yet).`);
+    console.log(`Listing queue of ${id}:`);
+    for (const e of entries) console.log(`  ${e.state === "uncertain" ? "⚠" : e.state === "listed" ? "✔" : "·"} ${e.itemId.padEnd(12)} ${e.state.padEnd(16)} ${e.updatedAt}${e.listedUrl ? `  ${e.listedUrl}` : ""}${e.note ? `\n      ${e.note}` : ""}`);
+    if (entries.some((e) => e.state === "uncertain")) console.log("Resolve uncertain items with: video-2-vinted queue --resolve <itemId>=listed|not-listed");
   });
 
 program
