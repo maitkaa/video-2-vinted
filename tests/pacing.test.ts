@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -169,7 +169,7 @@ describe("scheduler, caps and stop (fake timers)", () => {
   it("no gap before the first listing; then a random 60–180 s gap that counts time already spent", async () => {
     const { controller, scheduler } = setup({}, () => 0.5); // gap = 120 s
     expect(await scheduler.beforeListing()).toBeNull(); // immediate
-    scheduler.markListingEnded();
+    await scheduler.markListingEnded();
     await vi.advanceTimersByTimeAsync(30_000); // e.g. the human reviewed for 30 s
     let done = false;
     const p = scheduler.beforeListing().then(() => (done = true));
@@ -187,7 +187,7 @@ describe("scheduler, caps and stop (fake timers)", () => {
 
   it("backs off after failures (honouring Retry-After) and asks to stop after N in a row", async () => {
     const { controller, scheduler } = setup({ backoff: { baseSec: 60, jitter: 0, maxConsecutiveFailures: 3 }, listingGapSec: { min: 10, max: 10 } });
-    expect(scheduler.recordFailure("HTTP 429")).toMatchObject({ stop: false, consecutiveFailures: 1, backoffMs: 60_000 });
+    expect(await scheduler.recordFailure("HTTP 429")).toMatchObject({ stop: false, consecutiveFailures: 1, backoffMs: 60_000 });
     let done = false;
     const p = scheduler.beforeListing().then(() => (done = true));
     await untilState(controller, "backoff");
@@ -197,8 +197,8 @@ describe("scheduler, caps and stop (fake timers)", () => {
     expect(done).toBe(false);
     await vi.advanceTimersByTimeAsync(1);
     await p;
-    expect(scheduler.recordFailure("HTTP 503", 300_000).backoffMs).toBe(300_000); // Retry-After > backoff (120 s)
-    expect(scheduler.recordFailure("timeout")).toMatchObject({ stop: true, consecutiveFailures: 3, backoffMs: 240_000 });
+    expect((await scheduler.recordFailure("HTTP 503", 300_000)).backoffMs).toBe(300_000); // Retry-After > backoff (120 s)
+    expect(await scheduler.recordFailure("timeout")).toMatchObject({ stop: true, consecutiveFailures: 3, backoffMs: 240_000 });
     scheduler.recordOk();
     expect(scheduler.consecutiveFailures).toBe(0);
     expect(controller.status().consecutiveFailures).toBe(0);
@@ -206,7 +206,7 @@ describe("scheduler, caps and stop (fake timers)", () => {
 
   it("stop interrupts a long wait promptly", async () => {
     const { controller, scheduler } = setup({ listingGapSec: { min: 3000, max: 3000 } });
-    scheduler.markListingEnded();
+    await scheduler.markListingEnded();
     const p = scheduler.beforeListing();
     await untilState(controller, "waiting");
     controller.stop("Stopped from the review UI");
@@ -233,6 +233,57 @@ describe("scheduler, caps and stop (fake timers)", () => {
     vi.setSystemTime(new Date(2027, 0, 1, 0, 0, 1));
     expect(await setup({ dailyCap: 3 }).scheduler.capReason()).toBeNull();
     expect(await new PacingLedger(dir).count(Date.now())).toBe(0);
+  });
+
+  it("persists the listing gap and backoff: a restarted run still waits (and can be stopped)", async () => {
+    const a = setup({ listingGapSec: { min: 600, max: 600 } });
+    await a.scheduler.markListingEnded();
+    // "Stop" + new run 100 s later: new scheduler / controller, same data dir.
+    await vi.advanceTimersByTimeAsync(100_000);
+    const b = setup({ listingGapSec: { min: 600, max: 600 } });
+    let done = false;
+    const p = b.scheduler.beforeListing().then(() => (done = true));
+    await untilState(b.controller, "waiting");
+    expect(Date.parse(b.controller.status().nextActionAt!) - Date.now()).toBe(500_000);
+    await vi.advanceTimersByTimeAsync(499_999);
+    expect(done).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await p;
+    // A backoff persisted by a rate-limited run is honoured by the next run, labelled as backoff, and is stoppable.
+    await b.scheduler.recordFailure("HTTP 429", 120_000);
+    const c = setup();
+    const q = c.scheduler.beforeListing();
+    await untilState(c.controller, "backoff");
+    expect(c.controller.status().waitReason).toMatch(/HTTP 429/);
+    c.controller.stop("Stopped from the review UI");
+    await expect(q).rejects.toBeInstanceOf(RunStoppedError);
+  });
+
+  it("never shortens Retry-After: beyond backoff.maxSec the full wait is persisted and the run stops", async () => {
+    const { scheduler } = setup({ backoff: { baseSec: 60, maxSec: 300, jitter: 0 } });
+    const f = await scheduler.recordFailure("HTTP 429", 3_600_000);
+    expect(f).toMatchObject({ stop: true, retryAfterExceeded: true, backoffMs: 3_600_000, consecutiveFailures: 1 });
+    expect(await new PacingLedger(dir).nextAllowed()).toMatchObject({ backoffUntil: Date.now() + 3_600_000 });
+    // Within maxSec: honoured exactly, no stop.
+    const g = await setup({ backoff: { baseSec: 10, maxSec: 300, jitter: 0 } }).scheduler.recordFailure("HTTP 429", 250_000);
+    expect(g).toMatchObject({ stop: false, retryAfterExceeded: false, backoffMs: 250_000 });
+    // A later, shorter backoff never lowers the persisted one.
+    expect((await new PacingLedger(dir).nextAllowed()).backoffUntil).toBe(Date.now() + 3_600_000);
+  });
+
+  it("fails closed on a corrupt or unreadable ledger (only a missing file starts fresh)", async () => {
+    const ledger = new PacingLedger(dir);
+    expect(await ledger.count(Date.now())).toBe(0); // ENOENT
+    writeFileSync(ledger.file, "{corrupt");
+    await expect(ledger.count(Date.now())).rejects.toThrow(/corrupt/);
+    await expect(setup().scheduler.capReason()).rejects.toThrow(/corrupt/);
+    writeFileSync(ledger.file, JSON.stringify({ version: 1, days: { x: -1 } }));
+    await expect(ledger.increment(Date.now())).rejects.toThrow(/corrupt/);
+    expect(readFileSync(ledger.file, "utf8")).toContain("-1"); // never overwritten
+    // Old files without the `next` block keep working.
+    writeFileSync(ledger.file, JSON.stringify({ version: 1, days: { [localDayKey(Date.now())]: 4 } }));
+    expect(await ledger.count(Date.now())).toBe(4);
+    expect(await ledger.nextAllowed()).toEqual({ gapUntil: 0, backoffUntil: 0, backoffReason: "" });
   });
 });
 
@@ -335,6 +386,11 @@ describe("persistent queue & listing lock", () => {
     await mkdir(store.sessionDir(SID), { recursive: true });
     writeFileSync(ListingQueue.fileFor(store, SID), "{ broken");
     await expect(ListingQueue.load(store, SID)).rejects.toThrow(/unreadable/);
+    // Read errors other than "missing" (here: a directory in its place) fail closed too.
+    const file = ListingQueue.fileFor(store, SID);
+    rmSync(file);
+    mkdirSync(file);
+    await expect(ListingQueue.load(store, SID)).rejects.toThrow(/cannot be read/);
   });
 
   it("allows one listing run per workspace; stale locks of dead processes are taken over", async () => {

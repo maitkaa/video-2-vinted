@@ -30,8 +30,28 @@ export interface Scenario {
   /** Mirror the description into visible text (like a preview): its words must not trigger detection. */
   previewDescription: boolean;
   uploadTo: string | null;
+  /** Delay (ms) between the Upload click and the navigation. */
+  uploadDelayMs: number;
+  /** Upload click also triggers: a first-party 429 XHR, and/or a "Too many requests" banner. */
+  uploadRateLimit: "none" | "xhr" | "banner";
+  /** Show a CAPTCHA once the given field receives input (i.e. mid-fill). */
+  captchaOnInput: "title" | "description" | null;
+  /** Remove a form row (e.g. "#p" = price) so the filler reports a missing field. */
+  removeRow: string | null;
 }
-export const DEFAULT_SCENARIO: Scenario = { captcha: false, rateLimitFetch: false, rateLimitBanner: false, thirdParty403: false, uploadNavigates: true, previewDescription: false, uploadTo: null };
+export const DEFAULT_SCENARIO: Scenario = {
+  captcha: false,
+  rateLimitFetch: false,
+  rateLimitBanner: false,
+  thirdParty403: false,
+  uploadNavigates: true,
+  previewDescription: false,
+  uploadTo: null,
+  uploadDelayMs: 0,
+  uploadRateLimit: "none",
+  captchaOnInput: null,
+  removeRow: null,
+};
 
 function formHtml(s: Scenario): string {
   return mockVintedFormHtml({ captcha: s.captcha }).replace(
@@ -42,7 +62,16 @@ function formHtml(s: Scenario): string {
   if (S.thirdParty403) fetch("http://tracker.example/px", { mode: "no-cors" }).catch(() => {});
   if (S.rateLimitBanner) { const b = document.createElement("div"); b.setAttribute("role", "alert"); b.textContent = "Too many requests. Please try again later."; document.body.prepend(b); }
   if (S.previewDescription) { const p = document.createElement("div"); p.id = "preview"; document.body.appendChild(p); setInterval(() => (p.textContent = document.getElementById("d").value), 50); }
-  document.getElementById("publish").addEventListener("click", () => { if (S.uploadNavigates) location.href = S.uploadTo || "/items/" + (1000 + Math.floor(Math.random() * 9000)) + "-listed"; });
+  if (S.removeRow) document.querySelector(S.removeRow)?.closest(".row")?.remove();
+  if (S.captchaOnInput) document.getElementById(S.captchaOnInput === "title" ? "t" : "d").addEventListener("input", () => {
+    if (document.getElementById("captcha-box")) return;
+    const c = document.createElement("div"); c.className = "captcha"; c.id = "captcha-box"; c.textContent = "Please verify you are human (fake CAPTCHA)"; document.body.prepend(c);
+  });
+  document.getElementById("publish").addEventListener("click", () => {
+    if (S.uploadRateLimit === "xhr") fetch("/api/drafts", { method: "POST" }).catch(() => {});
+    if (S.uploadRateLimit === "banner") { const b = document.createElement("div"); b.setAttribute("role", "alert"); b.textContent = "Too many requests. Please try again later."; document.body.prepend(b); }
+    if (S.uploadNavigates) setTimeout(() => (location.href = S.uploadTo || "/items/" + (1000 + Math.floor(Math.random() * 9000)) + "-listed"), S.uploadDelayMs);
+  });
 </script></body>`,
   );
 }
@@ -97,6 +126,7 @@ export function usePacedMock(dir: () => string): PacedMock {
         h.successHits++;
         return res.end("<!doctype html><title>Listed</title><h1>MOCK: your item is listed</h1>");
       }
+      if ((req.url ?? "").startsWith("/catalog")) return res.end("<!doctype html><title>Catalog</title><h1>MOCK: catalog (not the listing form)</h1>");
       res.end(formHtml(h.scenario));
     });
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));

@@ -170,15 +170,19 @@ export function isSuccessUrl(url: string, formUrl: string, cfg: Pick<DetectionCo
 
 /* ---------- Browser probes (thin wrappers around the pure functions) ---------- */
 
-async function visible(page: Page, selector: string): Promise<boolean> {
-  return page.locator(selector).first().isVisible().catch(() => false);
+/** True if ANY element matching `selector` is visible (a hidden first match must not mask a visible challenge). */
+export async function anyMatchVisible(page: Page, selector: string, maxMatches = 25): Promise<boolean> {
+  const all = page.locator(selector);
+  const n = Math.min(await all.count().catch(() => 0), maxMatches);
+  for (let i = 0; i < n; i++) if (await all.nth(i).isVisible().catch(() => false)) return true;
+  return false;
 }
 
 export async function snapshotPage(page: Page, cfg: DetectionConfig): Promise<PageSnapshot> {
   const captchaSelectors: string[] = [];
-  for (const sel of cfg.captchaSelectors) if (await visible(page, sel)) captchaSelectors.push(sel);
+  for (const sel of cfg.captchaSelectors) if (await anyMatchVisible(page, sel)) captchaSelectors.push(sel);
   let loginControlVisible = false;
-  for (const sel of LOGIN_HINTS) if (await visible(page, sel)) loginControlVisible = true;
+  for (const sel of LOGIN_HINTS) if (await anyMatchVisible(page, sel)) loginControlVisible = true;
   const text = await page
     .evaluate(() => (globalThis as unknown as { document?: { body?: { innerText?: string } } }).document?.body?.innerText ?? "")
     .catch(() => "");
@@ -201,7 +205,7 @@ export async function detectListingSuccess(page: Page, formUrl: string, cfg: Det
   if (page.isClosed()) return null;
   const url = page.url();
   if (isSuccessUrl(url, formUrl, cfg)) return url;
-  for (const sel of cfg.successSelectors) if (await visible(page, sel)) return `${url} (${sel})`;
+  for (const sel of cfg.successSelectors) if (await anyMatchVisible(page, sel)) return `${url} (${sel})`;
   return null;
 }
 
@@ -243,30 +247,67 @@ export class ResponseMonitor {
 
 /**
  * Watch (never block) clicks on the page's publish/upload button, so that if the human clicks Upload and the run is
- * then stopped or errors out before a success signal, the item is marked `uncertain` instead of being re-listed.
+ * then stopped, errors out or the tab is closed before a success signal, the item is marked `uncertain` instead of
+ * being re-listed. Clicks are reported to Node through an exposed binding (remembered even after the page navigates
+ * or closes) and re-installed on every navigation via an init script; the in-page flag is a fallback.
  */
+export class PublishClickWatch {
+  private clickedAt: number | null = null;
+
+  private constructor(private readonly page: Page) {}
+
+  static async install(page: Page, publishPattern: RegExp): Promise<PublishClickWatch> {
+    const watch = new PublishClickWatch(page);
+    await page
+      .exposeBinding("__v2vPublishClicked", () => {
+        watch.clickedAt ??= Date.now();
+      })
+      .catch(() => undefined); // already exposed on a reused page: the in-page flag still works
+    await page.addInitScript(publishWatchScript, publishPattern.source).catch(() => undefined);
+    await page.evaluate(publishWatchScript, publishPattern.source).catch(() => undefined);
+    return watch;
+  }
+
+  /** Upload was clicked (or the form submitted) at any point since install. */
+  async clicked(): Promise<boolean> {
+    if (this.clickedAt !== null) return true;
+    return publishClicked(this.page);
+  }
+}
+
+/** Runs inside the page (serialised by Playwright): must stay self-contained. */
+function publishWatchScript(src: string): void {
+  const g = globalThis as unknown as {
+    __v2vPublishWatch?: boolean;
+    __v2vPublishClickedAt?: number;
+    __v2vPublishClicked?: () => unknown;
+    document?: { addEventListener: (t: string, fn: (e: { target: unknown }) => void, capture: boolean) => void };
+  };
+  if (g.__v2vPublishWatch || !g.document) return;
+  g.__v2vPublishWatch = true;
+  const re = new RegExp(src, "i");
+  const record = () => {
+    g.__v2vPublishClickedAt = Date.now();
+    try {
+      void g.__v2vPublishClicked?.();
+    } catch {
+      // binding unavailable: the in-page flag remains
+    }
+  };
+  const mark = (el: unknown) => {
+    const e = el as { closest?: (s: string) => { innerText?: string; value?: string; getAttribute: (n: string) => string | null } | null } | null;
+    const b = e?.closest?.('button,[role="button"],input[type="submit"]');
+    if (!b) return;
+    const text = (b.innerText || b.value || b.getAttribute("aria-label") || "").trim();
+    if (re.test(text)) record();
+  };
+  g.document.addEventListener("click", (e) => mark(e.target), true);
+  g.document.addEventListener("submit", record, true);
+}
+
+/** Backwards-compatible helper: in-page watch only (prefer `PublishClickWatch.install`). */
 export async function installPublishClickWatch(page: Page, publishPattern: RegExp): Promise<void> {
-  await page
-    .evaluate((src) => {
-      const g = globalThis as unknown as {
-        __v2vPublishWatch?: boolean;
-        __v2vPublishClickedAt?: number;
-        document: { addEventListener: (t: string, fn: (e: { target: unknown }) => void, capture: boolean) => void };
-      };
-      if (g.__v2vPublishWatch) return;
-      g.__v2vPublishWatch = true;
-      const re = new RegExp(src, "i");
-      const mark = (el: unknown) => {
-        const e = el as { closest?: (s: string) => { innerText?: string; value?: string; getAttribute: (n: string) => string | null } | null } | null;
-        const b = e?.closest?.('button,[role="button"],input[type="submit"]');
-        if (!b) return;
-        const text = (b.innerText || b.value || b.getAttribute("aria-label") || "").trim();
-        if (re.test(text)) g.__v2vPublishClickedAt = Date.now();
-      };
-      g.document.addEventListener("click", (e) => mark(e.target), true);
-      g.document.addEventListener("submit", () => (g.__v2vPublishClickedAt = Date.now()), true);
-    }, publishPattern.source)
-    .catch(() => undefined);
+  await page.evaluate(publishWatchScript, publishPattern.source).catch(() => undefined);
 }
 
 export async function publishClicked(page: Page): Promise<boolean> {

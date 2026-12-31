@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-import { DEFAULT_PACING_CONFIG, PacingConfigSchema, type BackoffConfig, type PacingConfig } from "../types/index.js";
+import { DEFAULT_PACING_CONFIG, PacingConfigSchema, type BackoffConfig, type PacingConfig, type PacingStatus } from "../types/index.js";
 import { writeJsonAtomic } from "../store/store.js";
 import { AppError } from "../util/errors.js";
 
@@ -147,23 +147,51 @@ export async function savePacingConfig(dataDir: string, patch: unknown, { replac
 
 /* ---------- Daily ledger (<dataDir>/pacing-state.json) ---------- */
 
-const LedgerSchema = z.object({ version: z.literal(1), days: z.record(z.string(), z.number().int().nonnegative()).default({}) });
+const NextAllowedSchema = z.object({
+  /** Earliest time (ms) the next listing may start because of the gap after the previous one. */
+  gapUntil: z.number().nonnegative().default(0),
+  /** Earliest time (ms) the next listing may start because of a backoff / server Retry-After. */
+  backoffUntil: z.number().nonnegative().default(0),
+  backoffReason: z.string().default(""),
+});
+export type NextAllowed = z.infer<typeof NextAllowedSchema>;
 
-/** Persistent per-day listing counter for the daily cap (kept for 14 days). */
+const LedgerSchema = z.object({
+  version: z.literal(1),
+  days: z.record(z.string(), z.number().int().nonnegative()).default({}),
+  /** Persisted pacing restriction, honoured across runs and restarts. */
+  next: NextAllowedSchema.default({ gapUntil: 0, backoffUntil: 0, backoffReason: "" }),
+});
+type LedgerData = z.infer<typeof LedgerSchema>;
+
+/**
+ * Persistent pacing state (`<dataDir>/pacing-state.json`): listings per local day (daily cap, kept 14 days) and the
+ * next allowed listing time (gap + backoff), so stopping and restarting a run never skips a wait.
+ * Fails closed: an unreadable or corrupt file stops listing runs instead of silently resetting the caps.
+ */
 export class PacingLedger {
   readonly file: string;
   constructor(dataDir: string) {
     this.file = path.join(dataDir, PACING_LEDGER_FILE);
   }
 
-  private async read(): Promise<z.infer<typeof LedgerSchema>> {
+  private async read(): Promise<LedgerData> {
+    let raw: string;
     try {
-      const parsed = LedgerSchema.safeParse(JSON.parse(await readFile(this.file, "utf8")));
-      if (parsed.success) return parsed.data;
-    } catch {
-      // missing / unreadable: start fresh
+      raw = await readFile(this.file, "utf8");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return LedgerSchema.parse({ version: 1 });
+      throw new AppError(`Pacing state ${this.file} is unreadable (${(err as Error).message}). Fix its permissions before listing again.`, 500, "pacing_state_corrupt");
     }
-    return { version: 1, days: {} };
+    try {
+      return LedgerSchema.parse(JSON.parse(raw));
+    } catch (err) {
+      throw new AppError(
+        `Pacing state ${this.file} is corrupt (${(err as Error).message.split("\n")[0]}). It holds today's listing count and pending waits, so listing is refused until you fix or delete it.`,
+        500,
+        "pacing_state_corrupt",
+      );
+    }
   }
 
   async count(nowMs: number): Promise<number> {
@@ -179,6 +207,29 @@ export class PacingLedger {
     await writeJsonAtomic(this.file, data);
     return data.days[key]!;
   }
+
+  async nextAllowed(): Promise<NextAllowed> {
+    return (await this.read()).next;
+  }
+
+  /** Raise (never lower) the persisted restriction. */
+  async raiseNextAllowed(patch: { gapUntil?: number; backoffUntil?: number; backoffReason?: string }): Promise<NextAllowed> {
+    const data = await this.read();
+    if (patch.gapUntil !== undefined) data.next.gapUntil = Math.max(data.next.gapUntil, patch.gapUntil);
+    if (patch.backoffUntil !== undefined && patch.backoffUntil >= data.next.backoffUntil) {
+      data.next.backoffUntil = patch.backoffUntil;
+      data.next.backoffReason = patch.backoffReason ?? data.next.backoffReason;
+    }
+    await writeJsonAtomic(this.file, data);
+    return data.next;
+  }
+}
+
+/** Earliest next-listing time from a persisted restriction, with the state/reason to show (null if none pending). */
+export function pendingWait(next: NextAllowed, nowMs: number): { until: number; state: "waiting" | "backoff"; reason: string } | null {
+  const until = Math.max(next.gapUntil, next.backoffUntil);
+  if (until <= nowMs) return null;
+  return next.backoffUntil > nowMs ? { until, state: "backoff", reason: next.backoffReason || "backoff" } : { until, state: "waiting", reason: "gap before the next listing" };
 }
 
 /* ---------- Scheduler ---------- */
@@ -192,27 +243,29 @@ export interface PacingReporter {
 }
 
 export interface FailureOutcome {
-  /** True when `maxConsecutiveFailures` is reached: the run must stop. */
+  /** True when the run must stop: `maxConsecutiveFailures` reached, or the server asked to wait longer than `backoff.maxSec`. */
   stop: boolean;
   consecutiveFailures: number;
-  /** Backoff before the next listing (ms). */
+  /** Wait before the next listing (ms): never shorter than the server's Retry-After. */
   backoffMs: number;
+  /** The server's Retry-After exceeded `backoff.maxSec`: the full wait is persisted and the run stops. */
+  retryAfterExceeded: boolean;
 }
 
 /**
  * Human pacing, caps and backoff for one run.
  *  - `step()` between form steps (random `stepDelaySec`)
- *  - `beforeListing()` before each listing: checks the session/daily caps, then waits until both the random
- *    `listingGapSec` since the previous listing ended and any pending backoff have passed
+ *  - `beforeListing()` before each listing: checks the session/daily caps, then waits until the random
+ *    `listingGapSec` after the previous listing and any pending backoff have passed — including waits persisted by
+ *    earlier runs (`pacing-state.json`), so a restart never skips them
+ *  - `markListingEnded()` after a listing attempt (picks and persists the next gap)
  *  - `recordListing()` after a submit / draft save (counts toward both caps, persisted for the daily cap)
- *  - `recordFailure()` after an error / rate-limit signal (exponential backoff with jitter; stop after N in a row)
+ *  - `recordFailure()` after an error / rate-limit signal (exponential backoff with jitter, never shorter than
+ *    Retry-After; stop after N in a row)
  */
 export class PacingScheduler {
   sessionCount = 0;
   consecutiveFailures = 0;
-  private lastListingEndedAt: number | null = null;
-  private notBefore = 0;
-  private notBeforeReason = "";
 
   constructor(
     readonly config: PacingConfig,
@@ -241,31 +294,19 @@ export class PacingScheduler {
     await this.reporter.wait(pickDelayMs(this.config.stepDelaySec, this.clock.random), "running", label, this.clock.sleep);
   }
 
-  /** Wait for the listing gap and any pending backoff. Returns a cap reason instead if a cap is reached. */
+  /** Wait for the (persisted) listing gap and backoff. Returns a cap reason instead if a cap is reached. */
   async beforeListing(): Promise<string | null> {
     const cap = await this.capReason();
     if (cap) return cap;
     const now = this.clock.now();
-    let until = 0;
-    let state: "waiting" | "backoff" = "waiting";
-    let reason = "";
-    if (this.lastListingEndedAt !== null) {
-      until = this.lastListingEndedAt + pickDelayMs(this.config.listingGapSec, this.clock.random);
-      reason = "gap before the next listing";
-    }
-    // A pending backoff is always shown as "backoff" (even when the random gap happens to be longer).
-    if (this.notBefore > now) {
-      until = Math.max(until, this.notBefore);
-      state = "backoff";
-      reason = this.notBeforeReason;
-    }
-    if (until > now) await this.reporter.wait(until - now, state, reason, this.clock.sleep);
+    const pending = pendingWait(await this.ledger.nextAllowed(), now);
+    if (pending) await this.reporter.wait(pending.until - now, pending.state, pending.reason, this.clock.sleep);
     return null;
   }
 
-  /** Mark the end of a listing attempt that touched Vinted (starts the gap clock). */
-  markListingEnded(): void {
-    this.lastListingEndedAt = this.clock.now();
+  /** Mark the end of a listing attempt that touched Vinted: picks the random gap and persists it. */
+  async markListingEnded(): Promise<void> {
+    await this.ledger.raiseNextAllowed({ gapUntil: this.clock.now() + pickDelayMs(this.config.listingGapSec, this.clock.random) });
   }
 
   /** A submitted / draft-saved listing: counts toward the caps (daily count is persisted). */
@@ -281,14 +322,58 @@ export class PacingScheduler {
     this.reporter.counters({ consecutiveFailures: 0 });
   }
 
-  /** Register a failure; schedules exponential backoff (at least `retryAfterMs` when the server sent Retry-After). */
-  recordFailure(reason: string, retryAfterMs = 0): FailureOutcome {
+  /**
+   * Register a failure and persist the backoff: exponential with jitter, but never shorter than the server's
+   * Retry-After. A Retry-After beyond `backoff.maxSec` is persisted in full and stops the run.
+   */
+  async recordFailure(reason: string, retryAfterMs = 0): Promise<FailureOutcome> {
     this.consecutiveFailures++;
     this.reporter.counters({ consecutiveFailures: this.consecutiveFailures });
-    const backoffMs = Math.max(backoffDelayMs(this.consecutiveFailures, this.config.backoff, this.clock.random), Math.min(retryAfterMs, this.config.backoff.maxSec * 1000));
-    this.notBefore = this.clock.now() + backoffMs;
-    this.notBeforeReason = `backoff after failure ${this.consecutiveFailures}/${this.config.backoff.maxConsecutiveFailures}: ${reason}`;
-    this.lastListingEndedAt = this.clock.now();
-    return { stop: this.consecutiveFailures >= this.config.backoff.maxConsecutiveFailures, consecutiveFailures: this.consecutiveFailures, backoffMs };
+    const retryAfterExceeded = retryAfterMs > this.config.backoff.maxSec * 1000;
+    const backoffMs = Math.max(backoffDelayMs(this.consecutiveFailures, this.config.backoff, this.clock.random), retryAfterMs);
+    const label = retryAfterMs > 0 && retryAfterMs >= backoffMs ? `${reason}; the server asked to wait ${Math.ceil(retryAfterMs / 1000)} s` : reason;
+    await this.ledger.raiseNextAllowed({
+      backoffUntil: this.clock.now() + backoffMs,
+      backoffReason: `backoff after failure ${this.consecutiveFailures}/${this.config.backoff.maxConsecutiveFailures}: ${label}`,
+    });
+    return {
+      stop: retryAfterExceeded || this.consecutiveFailures >= this.config.backoff.maxConsecutiveFailures,
+      consecutiveFailures: this.consecutiveFailures,
+      backoffMs,
+      retryAfterExceeded,
+    };
   }
+}
+
+/** Last finished run, shown in the idle status (state + final message). */
+export interface LastRunInfo {
+  state: string;
+  message: string;
+  stopReason: string | null;
+  sessionId: string | null;
+}
+
+/**
+ * Fresh status while no run is active: current config caps, today's persisted count (recomputed, so it rolls over at
+ * local midnight), the persisted next allowed listing time, and the last run's outcome as context only.
+ */
+export async function idlePacingSnapshot(dataDir: string, nowMs: number, base: PacingStatus, lastRun: LastRunInfo | null = null): Promise<PacingStatus> {
+  const config = await loadPacingConfig(dataDir).catch(() => DEFAULT_PACING_CONFIG);
+  const ledger = new PacingLedger(dataDir);
+  const pending = pendingWait(await ledger.nextAllowed(), nowMs);
+  const parts: string[] = [];
+  if (lastRun) parts.push(`Last run ${lastRun.state}: ${lastRun.message}`);
+  if (pending) parts.push(`${pending.state === "backoff" ? "Backing off" : "Next listing"} not before ${new Date(pending.until).toLocaleTimeString()} (${pending.reason}).`);
+  return {
+    ...base,
+    sessionId: lastRun?.sessionId ?? null,
+    message: parts.length ? parts.join(" ") : base.message,
+    nextActionAt: pending ? new Date(pending.until).toISOString() : null,
+    waitReason: pending ? (pending.state === "backoff" ? pending.reason : "gap before the next listing (any new run waits for it)") : null,
+    sessionCap: config.sessionCap,
+    dailyCap: config.dailyCap,
+    maxConsecutiveFailures: config.backoff.maxConsecutiveFailures,
+    todayCount: await ledger.count(nowMs),
+    stopReason: lastRun?.stopReason ?? null,
+  };
 }

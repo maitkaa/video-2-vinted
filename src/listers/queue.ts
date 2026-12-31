@@ -46,8 +46,10 @@ export class ListingQueue {
     let raw: string | null = null;
     try {
       raw = await readFile(file, "utf8");
-    } catch {
-      // no queue yet
+    } catch (err) {
+      // Only a missing file means "no queue yet"; anything else (permissions, EISDIR, I/O) must not reset it.
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT")
+        throw new AppError(`Listing queue ${file} cannot be read (${(err as Error).message}). Fix it before listing again.`, 500, "queue_corrupt");
     }
     if (raw === null) return new ListingQueue(file, { version: 1, sessionId, updatedAt: nowIso(), entries: {} });
     try {
@@ -203,4 +205,27 @@ export async function acquireListingLock(dataDir: string, sessionId: string): Pr
     }
   }
   throw new AppError(`Could not acquire the listing lock ${file}`, 409, "busy");
+}
+
+/**
+ * Load a session's queue for display / resolution. If entries are still in flight (a run crashed or was killed) and
+ * no listing run holds the lock, they are recovered as `uncertain` right away, so they can be resolved without
+ * starting another listing run. While a run is active the queue is returned as is.
+ */
+export async function loadQueueForReview(store: WorkspaceStore, sessionId: string): Promise<{ queue: ListingQueue; recovered: string[] }> {
+  const queue = await ListingQueue.load(store, sessionId);
+  if (!queue.entries().some((e) => IN_FLIGHT_QUEUE_STATES.includes(e.state))) return { queue, recovered: [] };
+  let lock: Awaited<ReturnType<typeof acquireListingLock>>;
+  try {
+    lock = await acquireListingLock(store.dataDir, sessionId);
+  } catch (err) {
+    if (err instanceof AppError && err.status === 409) return { queue, recovered: [] }; // a run is active
+    throw err;
+  }
+  try {
+    const fresh = await ListingQueue.load(store, sessionId);
+    return { queue: fresh, recovered: await fresh.recover() };
+  } finally {
+    await lock.release();
+  }
 }

@@ -16,8 +16,8 @@ import { createProvider, PROVIDER_NAMES } from "../providers/factory.js";
 import { ExportAdapter } from "../listers/export.js";
 import { VINTED_LIST_MODES, VintedPlaywrightLister, loginInteractive, type VintedListMode } from "../listers/vinted.js";
 import { ListingRunController } from "../listers/controller.js";
-import { PacingLedger, loadPacingConfig, mergeDeep, pacingConfigPath, readPacingConfigFile, savePacingConfig } from "../listers/pacing.js";
-import { ListingQueue, acquireListingLock } from "../listers/queue.js";
+import { PacingLedger, loadPacingConfig, pendingWait, mergeDeep, pacingConfigPath, readPacingConfigFile, savePacingConfig } from "../listers/pacing.js";
+import { ListingQueue, acquireListingLock, loadQueueForReview } from "../listers/queue.js";
 import { runLister } from "../listers/run.js";
 import { buildListingPreview, defaultPreviewDir, writeListingPreview } from "../listers/preview.js";
 import { screenshotPreviewForms } from "../listers/fixture-form.js";
@@ -560,8 +560,11 @@ program
     if (o.reset) config = await savePacingConfig(s.dataDir, {}, { replace: true });
     if (o.set?.length) config = await savePacingConfig(s.dataDir, setterLayer(o.set));
     config ??= await loadPacingConfig(s.dataDir);
-    const today = await new PacingLedger(s.dataDir).count(Date.now());
-    if (o.json) return console.log(JSON.stringify({ config, todayCount: today, file: pacingConfigPath(s.dataDir) }, null, 2));
+    const ledger = new PacingLedger(s.dataDir);
+    const today = await ledger.count(Date.now());
+    const next = await ledger.nextAllowed();
+    const pending = pendingWait(next, Date.now());
+    if (o.json) return console.log(JSON.stringify({ config, todayCount: today, nextAllowed: next, file: pacingConfigPath(s.dataDir) }, null, 2));
     console.log(`Safe pacing (${pacingConfigPath(s.dataDir)}${o.reset ? ", reset" : ""}${o.set?.length ? ", updated" : ""}):`);
     console.log(`  step delay      ${config.stepDelaySec.min}–${config.stepDelaySec.max} s`);
     console.log(`  listing gap     ${config.listingGapSec.min}–${config.listingGapSec.max} s`);
@@ -569,6 +572,7 @@ program
     console.log(`  backoff         ${config.backoff.baseSec} s × ${config.backoff.factor}^n, max ${config.backoff.maxSec} s, ±${Math.round(config.backoff.jitter * 100)} % jitter; stop after ${config.backoff.maxConsecutiveFailures} failures in a row`);
     console.log(`  timeouts        confirm ${config.confirmTimeoutMin} min, handover ${config.handoverTimeoutMin} min, verify after Upload ${config.submitVerifySec} s`);
     console.log(`  detection       responses ${config.detection.responses ? `on (${config.detection.statusCodes.join(", ")}${config.detection.serverErrors ? ", 5xx" : ""})` : "off"}; ${config.detection.rateLimitTexts.length} rate-limit texts, ${config.detection.captchaSelectors.length} CAPTCHA selectors, ${config.detection.verificationTexts.length} verification texts`);
+    if (pending) console.log(`  next listing    not before ${new Date(pending.until).toLocaleString()} (${pending.reason}); every run honours this wait`);
     console.log("  (see --json for every detection pattern; change with --set, the review UI settings, or flags on `list`)");
   });
 
@@ -585,6 +589,7 @@ program
       const lock = await acquireListingLock(s.dataDir, id);
       try {
         const queue = await ListingQueue.load(s, id);
+        for (const rid of await queue.recover()) console.log(`⚠ ${rid}: left in flight by an interrupted run → uncertain`);
         for (const r of o.resolve) {
           const [itemId, resolution] = r.split("=").map((x) => x.trim());
           const parsed = QueueResolutionSchema.safeParse(resolution);
@@ -604,8 +609,10 @@ program
         await lock.release();
       }
     }
-    const queue = await ListingQueue.load(s, id);
+    // Entries left in flight by a crashed run become "uncertain" (resolvable) here when no run is active.
+    const { queue, recovered } = await loadQueueForReview(s, id);
     if (o.json) return console.log(JSON.stringify(queue.snapshot(), null, 2));
+    for (const rid of recovered) console.log(`⚠ ${rid}: left in flight by an interrupted run → marked uncertain`);
     const entries = queue.entries();
     if (!entries.length) return console.log(`Listing queue of ${id} is empty (nothing was listed with a browser run yet).`);
     console.log(`Listing queue of ${id}:`);

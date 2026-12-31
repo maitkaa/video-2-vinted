@@ -184,7 +184,7 @@ export const api = {
   decideListing: (itemId: string, decision: ListingDecision) => request<{ status: PacingStatus }>("POST", "/api/listing/decision", { itemId, decision }),
   pacingConfig: () => request<PacingConfigView>("GET", "/api/pacing/config"),
   savePacingConfig: (config: Record<string, unknown>, replace = false) => request<PacingConfigView>("PUT", "/api/pacing/config", { config, replace }),
-  queue: (id: string) => request<{ queue: ListingQueueData }>("GET", `${s(id)}/queue`),
+  queue: (id: string) => request<{ queue: ListingQueueData; recovered?: string[] }>("GET", `${s(id)}/queue`),
   resolveQueue: (id: string, itemId: string, resolution: QueueResolution) =>
     request<{ entry: QueueEntry; queue: ListingQueueData; session: ApiSession }>("POST", `${s(id)}/queue/${encodeURIComponent(itemId)}/resolve`, { resolution }),
 };

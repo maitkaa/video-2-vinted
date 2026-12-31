@@ -56,22 +56,26 @@ export function PacingPanel({
   const [busy, setBusy] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
   const fetchedAt = useRef(Date.now());
-  const lastState = useRef<string | null>(null);
+  const sessionRef = useRef(session.id);
+  sessionRef.current = session.id;
 
+  // Status is recomputed by the server on every poll while idle (settings, today's count across midnight, persisted
+  // waits); the queue is always the CURRENT session's (responses for a previously shown session are dropped).
   const refresh = useCallback(async () => {
+    const sid = session.id;
     try {
-      const v = await api.listingStatus();
+      const [v, q] = await Promise.all([api.listingStatus(), api.queue(sid)]);
+      if (sessionRef.current !== sid) return;
       fetchedAt.current = Date.now();
       setView(v);
-      if (v.status.state !== lastState.current || v.running) {
-        lastState.current = v.status.state;
-        const q = await api.queue(session.id);
-        setQueue(Object.values(q.queue.entries));
-      }
+      setQueue(Object.values(q.queue.entries));
     } catch (err) {
-      onError((err as Error).message);
+      if (sessionRef.current === sid) onError((err as Error).message);
     }
   }, [session.id, onError]);
+
+  // Never show the previous session's queue while the new one loads.
+  useEffect(() => setQueue([]), [session.id]);
 
   const running = jobRunning || !!view?.running;
   useEffect(() => {
@@ -144,18 +148,18 @@ export function PacingPanel({
         </button>
       </div>
 
-      {st && (running || st.state === "stopped" || st.state === "done") && (
+      {st && (running || st.state === "stopped" || st.state === "done" || !!st.nextActionAt || st.message !== "No listing run") && (
         <p className="pacing-msg">
           {st.currentItemTitle && <strong>{st.currentItemTitle}: </strong>}
           {st.message}
           {remaining !== null && remaining > 0 && (
             <>
               {" "}
-              · <strong className="countdown">next action in {fmtCountdown(remaining)}</strong>
+              · <strong className="countdown">{running ? "next action in" : "next listing allowed in"} {fmtCountdown(remaining)}</strong>
               {st.waitReason && !st.message.includes(st.waitReason) ? ` (${st.waitReason})` : ""}
             </>
           )}
-          {!running && st.stopReason && st.state === "stopped" && <> — {st.stopReason}</>}
+          {!running && st.stopReason && !st.message.includes(st.stopReason) && <> — {st.stopReason}</>}
         </p>
       )}
 

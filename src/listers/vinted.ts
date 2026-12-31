@@ -27,12 +27,13 @@ import { ListingRunController, type ListingDecision } from "./controller.js";
 import { PacingLedger, PacingScheduler, RunStoppedError, abortableSleep, loadPacingConfig, stopReasonOf, systemClock, type PacingClock } from "./pacing.js";
 import { ListingQueue, acquireListingLock } from "./queue.js";
 import {
+  PublishClickWatch,
   ResponseMonitor,
+  anyMatchVisible,
   detectListingSuccess,
-  installPublishClickWatch,
   probePage,
-  publishClicked,
   type ChallengeSignal,
+  type PageProbe,
 } from "./detection.js";
 
 export const VINTED_LIST_MODES = ["dry-run", "assisted", "draft"] as const;
@@ -81,8 +82,8 @@ export interface FillReport {
 
 /** Optional hooks into the form filler (pacing between steps, detection checks). */
 export interface FillHooks {
-  /** Awaited before each form step (photos, title, …). May throw to abort filling. */
-  beforeStep?: (field: FormField) => Promise<void>;
+  /** Awaited before each form step (photos, title, …) with the report so far. May throw to abort filling. */
+  beforeStep?: (field: FormField, progress: FillReport) => Promise<void>;
 }
 
 const short = (v: string) => (v.length > 80 ? `${v.slice(0, 77)}…` : v);
@@ -149,7 +150,7 @@ async function pickDropdown(page: Page, field: DropdownField, value: string | nu
 }
 
 async function anyVisible(page: Page, selectors: readonly string[]): Promise<boolean> {
-  for (const sel of selectors) if (await page.locator(sel).first().isVisible().catch(() => false)) return true;
+  for (const sel of selectors) if (await anyMatchVisible(page, sel)) return true;
   return false;
 }
 
@@ -161,7 +162,7 @@ async function anyVisible(page: Page, selectors: readonly string[]): Promise<boo
 export async function fillListingForm(page: Page, plan: ListingPlan, hooks: FillHooks = {}): Promise<FillReport> {
   const report: FillReport = { fields: [], notes: [], captcha: false, loggedOut: false };
   const step = async (field: FormField) => {
-    if (hooks.beforeStep) await hooks.beforeStep(field);
+    if (hooks.beforeStep) await hooks.beforeStep(field, report);
   };
   if (/member\/(login|signup)|\/signup|\/login/i.test(page.url()) || (await anyVisible(page, LOGIN_HINTS))) {
     report.loggedOut = true;
@@ -269,11 +270,25 @@ export class BackoffSignalError extends Error {
   }
 }
 
+/** The form was lost (handover redirect, reload): reopen and refill it before anything is submitted. */
+class RefillNeededError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RefillNeededError";
+  }
+}
+
+type ItemFailure = { reason: string; retryAfterMs: number };
+type ItemOutcome = { result: ListerResult; listed: boolean; touched: boolean; stopped: boolean; failure: ItemFailure | null };
+
 /** Real-time polling interval while watching the page (independent of the pacing clock). */
 const POLL_MS = 500;
+/** Fill attempts per listing (the first one plus refills after a lost form / CAPTCHA). */
+const MAX_FILL_ATTEMPTS = 3;
 
 /** The page still shows the listing form (`/items/new`). */
 const onForm = (page: Page) => !page.isClosed() && /\/items\/new\b/i.test(page.url());
+const sameUrl = (a: string, b: string) => a.replace(/[?#].*$/, "").replace(/\/+$/, "") === b.replace(/[?#].*$/, "").replace(/\/+$/, "");
 
 /**
  * Vinted lister (human-in-the-loop by design).
@@ -413,10 +428,15 @@ export class VintedPlaywrightLister implements ListingAdapter {
         const outcome = await this.processItem({ plan, page, index: i, total: plans.length, queue, scheduler, controller, config, autoSubmit, usesQueue, log, result });
         results.push(outcome.result);
         if (outcome.listed) await markSessionListed(plan.itemId);
-        if (outcome.touched) scheduler.markListingEnded();
+        if (outcome.touched) await scheduler.markListingEnded();
         if (outcome.failure) {
-          const f = scheduler.recordFailure(outcome.failure.reason, outcome.failure.retryAfterMs);
-          if (f.stop) {
+          const f = await scheduler.recordFailure(outcome.failure.reason, outcome.failure.retryAfterMs);
+          if (f.retryAfterExceeded) {
+            const until = new Date(clock.now() + f.backoffMs).toLocaleString();
+            const msg = `Vinted asked to wait ${Math.ceil(f.backoffMs / 1000)} s (${outcome.failure.reason}), longer than the maximum backoff of ${config.backoff.maxSec} s. Stopped; the wait is saved and the next run will not start listing before ${until}.`;
+            controller.stop(msg);
+            log(`⛔ ${msg}`);
+          } else if (f.stop) {
             const msg = `Stopped after ${f.consecutiveFailures} consecutive failures (last: ${outcome.failure.reason}). Vinted may be rate limiting or having problems: wait a while before trying again. The queue is saved; run again to resume.`;
             controller.stop(msg);
             log(`⛔ ${msg}`);
@@ -455,7 +475,7 @@ export class VintedPlaywrightLister implements ListingAdapter {
     usesQueue: boolean;
     log: (m: string) => void;
     result: (plan: ListingPlan, ok: boolean, status: ListerResult["status"], message: string, notes?: string[]) => ListerResult;
-  }): Promise<{ result: ListerResult; listed: boolean; touched: boolean; stopped: boolean; failure: { reason: string; retryAfterMs: number } | null }> {
+  }): Promise<ItemOutcome> {
     const { plan, page, queue, scheduler, controller, config, autoSubmit, usesQueue, log, result } = args;
     const det = config.detection;
     const id = plan.itemId;
@@ -465,18 +485,58 @@ export class VintedPlaywrightLister implements ListingAdapter {
     let submitIntent = false;
     let formFilled = false;
     let report: FillReport | null = null;
+    let handovers = 0;
+    /** Rate-limit text seen outside guard() (while waiting for the human / verifying), not yet counted. */
+    let seenRateLimitText: string | null = null;
     const withFields = (r: ListerResult): ListerResult => (report ? { ...r, fields: report.fields } : r);
     const monitor = new ResponseMonitor(page, det, plan.url);
+    // Installed before the form opens: clicks are remembered across navigations and after the tab closes.
+    const clicks = await PublishClickWatch.install(page, PUBLISH_BUTTON_RE);
+    const observe = (probe: PageProbe) => {
+      if (probe.rateLimitText) seenRateLimitText ??= probe.rateLimitText;
+    };
+    const discardSignals = () => {
+      monitor.take();
+      seenRateLimitText = null;
+    };
+    /** Error / rate-limit signals not yet turned into a failure (manual Upload, verification, success page, …). */
+    const pendingFailure = (): ItemFailure | null => {
+      const sigs = monitor.take();
+      if (sigs.length) {
+        const s = sigs.find((x) => x.kind === "rate-limit") ?? sigs[0]!;
+        return { reason: `HTTP ${s.status} from ${s.url.slice(0, 120)}`, retryAfterMs: Math.max(...sigs.map((x) => x.retryAfterMs)) };
+      }
+      if (seenRateLimitText) {
+        const t = seenRateLimitText;
+        seenRateLimitText = null;
+        return { reason: `rate-limit message on the page: "${t}"`, retryAfterMs: 0 };
+      }
+      return null;
+    };
+    /** The browser still shows this listing's form. */
+    const onPlanForm = () => onForm(page) || (!page.isClosed() && sameUrl(page.url(), plan.url));
+    /** On the form, and the text fields filled so far still hold text (a reload / redirect empties them). */
+    const formIntact = async (r: FillReport | null): Promise<boolean> => {
+      if (!onPlanForm()) return false;
+      for (const f of r?.fields ?? []) {
+        if (f.status !== "filled" || (f.field !== "title" && f.field !== "description")) continue;
+        const hit = await resolveSelector(page, fieldSelectors(f.field), { timeout: 1000 });
+        const value = hit ? await hit.locator.inputValue().catch(() => null) : null;
+        if (!value?.trim()) return false;
+      }
+      return true;
+    };
 
     /** Pause for the human while a challenge is showing; re-check after each confirmation. */
     const handoverUntilClear = async (first: ChallengeSignal) => {
       let ch: ChallengeSignal | null = first;
       while (ch) {
+        handovers++;
         log(`  ⏸  ${ch.kind === "login" ? "Login" : ch.kind === "verification" ? "Verification / 2FA" : "CAPTCHA / bot check"} detected (${ch.evidence}). Handle it in the browser window, then confirm to continue.`);
         await controller.handover({ kind: ch.kind, evidence: ch.evidence, itemId: id }, handoverMs);
         ch = (await probePage(page, det, userTexts)).challenge;
       }
-      monitor.take(); // responses during the handover (e.g. the challenge's own 403s) are not failures
+      discardSignals(); // responses during the handover (e.g. the challenge's own 403s) are not failures
       controller.update({ state: "running", message: `Continuing "${plan.fields.title}"` });
     };
     /** Detection checkpoint: hand over on challenges, throw BackoffSignalError on rate-limit / error signals. */
@@ -484,11 +544,8 @@ export class VintedPlaywrightLister implements ListingAdapter {
       controller.check();
       const probe = await probePage(page, det, userTexts);
       if (probe.challenge) return handoverUntilClear(probe.challenge);
-      const sigs = monitor.take();
-      if (sigs.length) {
-        const s = sigs.find((x) => x.kind === "rate-limit") ?? sigs[0]!;
-        throw new BackoffSignalError(`HTTP ${s.status} from ${s.url.slice(0, 120)}`, s.retryAfterMs);
-      }
+      const f = pendingFailure();
+      if (f) throw new BackoffSignalError(f.reason, f.retryAfterMs);
       if (probe.rateLimitText) throw new BackoffSignalError(`rate-limit message on the page: "${probe.rateLimitText}"`);
     };
     /** Open the form (again, e.g. after a login handover redirected elsewhere). */
@@ -497,8 +554,34 @@ export class VintedPlaywrightLister implements ListingAdapter {
         controller.check();
         await page.goto(plan.url, { waitUntil: "domcontentloaded" });
         await guard();
-        if (/\/items\/new\b/i.test(page.url()) || page.url().replace(/\/+$/, "") === plan.url.replace(/\/+$/, "")) return;
+        if (onPlanForm()) return;
         log(`  ↪ The browser ended up on ${page.url()} — opening the listing form again`);
+      }
+      throw new Error(`could not open the listing form (the browser stays on ${page.url()})`);
+    };
+    const hooks: FillHooks = {
+      beforeStep: async (field, progress) => {
+        await scheduler.step(`before ${field}`);
+        const before = handovers;
+        await guard();
+        if (!onPlanForm()) throw new RefillNeededError(`The browser left the listing form while filling (now at ${page.isClosed() ? "a closed tab" : page.url()})`);
+        if (handovers !== before && !(await formIntact(progress))) throw new RefillNeededError("The form lost its contents during the handover");
+      },
+    };
+    /** Fill the open form; after a handover that lost the form (or a CAPTCHA on it), reopen and refill from scratch. */
+    const fillForm = async (): Promise<FillReport> => {
+      for (let attempt = 1; ; attempt++) {
+        try {
+          const r = await fillListingForm(page, plan, hooks);
+          if (!r.captcha || attempt >= MAX_FILL_ATTEMPTS) return r;
+          // A CAPTCHA appeared between the checkpoint and the filler's own check: hand over, then fill again.
+          await handoverUntilClear({ kind: "captcha", evidence: "CAPTCHA element on the form" });
+        } catch (err) {
+          if (!(err instanceof RefillNeededError) || attempt >= MAX_FILL_ATTEMPTS) throw err;
+          log(`  ↪ ${err.message} — opening the listing form again and refilling`);
+        }
+        if (await clicks.clicked()) throw new Error("Upload was clicked while the form was being filled");
+        await openForm();
       }
     };
     /** Wait for the success signal after an Upload click, handing over on challenges. */
@@ -508,18 +591,20 @@ export class VintedPlaywrightLister implements ListingAdapter {
         controller.check();
         const ok = await detectListingSuccess(page, plan.url, det);
         if (ok) return ok;
+        if (page.isClosed()) return null;
         const probe = await probePage(page, det, userTexts);
         if (probe.challenge) {
           await handoverUntilClear(probe.challenge);
           deadline = Date.now() + config.submitVerifySec * 1000;
           continue;
         }
+        observe(probe);
         if (probe.rateLimitText) return null;
         await abortableSleep(POLL_MS, controller.signal);
       }
       return null;
     };
-    const finishListed = async (how: "user" | "tool", proof: string) => {
+    const finishListed = async (how: "user" | "tool", proof: string): Promise<ItemOutcome> => {
       await setQ(id, "listed", { listedAt: nowIso(), listedUrl: proof, note: how === "user" ? "Uploaded by the user (verified)" : "Uploaded after explicit approval (verified)" });
       await scheduler.recordListing();
       log(`  ✔ Listed (${proof})`);
@@ -531,58 +616,61 @@ export class VintedPlaywrightLister implements ListingAdapter {
         failure: null,
       };
     };
-    const finishUncertain = async (why: string, extra: { failure?: { reason: string; retryAfterMs: number } | null; stopped?: boolean } = {}) => {
+    const finishUncertain = async (why: string, extra: { failure?: ItemFailure | null; stopped?: boolean } = {}): Promise<ItemOutcome> => {
       await setQ(id, "uncertain", { note: why });
       await scheduler.recordListing(); // may exist on Vinted: count it toward the caps
       log(`  ⚠ ${id}: outcome uncertain — ${why}`);
       return { result: withFields(result(plan, false, "uncertain", why, report?.notes ?? [])), listed: false, touched: true, stopped: !!extra.stopped, failure: extra.failure ?? null };
     };
     /** Safe end state for an item that did not reach a verified outcome. */
-    const settleUnverified = async (reason: string, opts: { failure?: { reason: string; retryAfterMs: number } | null; stopped?: boolean; skipped?: boolean } = {}) => {
+    const settleUnverified = async (reason: string, opts: { failure?: ItemFailure | null; stopped?: boolean; skipped?: boolean } = {}): Promise<ItemOutcome> => {
       const proof = await detectListingSuccess(page, plan.url, det).catch(() => null);
       if (proof) return finishListed(submitIntent ? "tool" : "user", proof);
-      const clicked = submitIntent || (await publishClicked(page));
-      // After filling, a page that left the form (in-page click flag lost on navigation) may mean Upload was clicked.
-      const leftForm = formFilled && !page.isClosed() && !onForm(page);
-      if (clicked || leftForm) {
-        const how = submitIntent ? "Upload was clicked by the tool" : clicked ? "Upload was clicked in the browser" : `the browser left the listing form (${page.url()})`;
+      const clicked = submitIntent || (await clicks.clicked());
+      // After filling, a page that left the form — or a closed tab — may mean Upload was clicked: never re-list it.
+      const closedAfterFill = formFilled && page.isClosed();
+      const leftForm = formFilled && !page.isClosed() && !onPlanForm();
+      if (clicked || closedAfterFill || leftForm) {
+        const how = submitIntent
+          ? "Upload was clicked by the tool"
+          : clicked
+            ? "Upload was clicked in the browser"
+            : closedAfterFill
+              ? "the browser tab was closed after the form was filled"
+              : `the browser left the listing form (${page.url()})`;
         return finishUncertain(`${reason}. ${how[0]!.toUpperCase()}${how.slice(1)} but no success signal was seen: check your Vinted listings, then mark it listed / not listed.`, opts);
       }
       if (opts.skipped) {
         await setQ(id, "skipped", { note: reason });
-        return { result: withFields(result(plan, true, "skipped", reason, report?.notes ?? [])), listed: false, touched: true, stopped: !!opts.stopped, failure: null };
+        return { result: withFields(result(plan, true, "skipped", reason, report?.notes ?? [])), listed: false, touched: true, stopped: !!opts.stopped, failure: opts.failure ?? null };
       }
       if (opts.stopped) {
         await setQ(id, "pending", { note: `Run stopped before submitting: ${reason}` });
-        return { result: withFields(result(plan, true, "skipped", `Not submitted: ${reason}`, report?.notes ?? [])), listed: false, touched: true, stopped: true, failure: null };
+        return { result: withFields(result(plan, true, "skipped", `Not submitted: ${reason}`, report?.notes ?? [])), listed: false, touched: true, stopped: true, failure: opts.failure ?? null };
       }
       await setQ(id, "failed", { note: reason });
       return { result: withFields(result(plan, false, "failed", reason, report?.notes ?? [])), listed: false, touched: true, stopped: false, failure: opts.failure ?? { reason, retryAfterMs: 0 } };
     };
+    /** The browser left the form after filling (not a challenge): verify, otherwise uncertain. */
+    const settleLeft = async (): Promise<ItemOutcome> => {
+      const ok = await verifySubmitted();
+      if (ok) return finishListed(submitIntent ? "tool" : "user", ok);
+      return finishUncertain(`The browser left the listing form (now at ${page.isClosed() ? "a closed tab" : page.url()}) without a recognised success signal: Upload may have been clicked. Check your Vinted listings, then mark it listed / not listed.`);
+    };
 
-    try {
+    const run = async (): Promise<ItemOutcome> => {
       await setQ(id, "filling", { attempts: (queue.get(id)?.attempts ?? 0) + 1, note: null, submitIntentAt: null });
       controller.update({ state: "running", currentItemId: id, currentItemTitle: plan.fields.title, message: `[${args.index + 1}/${args.total}] Filling "${plan.fields.title}"` });
       log(`[${args.index + 1}/${args.total}] Filling "${plan.fields.title}"…`);
       await openForm();
-      const hooks: FillHooks = {
-        beforeStep: async (field) => {
-          await scheduler.step(`before ${field}`);
-          await guard();
-        },
-      };
-      report = await fillListingForm(page, plan, hooks);
-      if (report.captcha) {
-        // A CAPTCHA appeared between the checkpoint and the filler's own check: hand over, then fill once more.
-        await handoverUntilClear({ kind: "captcha", evidence: "CAPTCHA element on the form" });
-        report = await fillListingForm(page, plan, hooks);
-      }
+      report = await fillForm();
       await guard();
       for (const n of report.notes) log(`  ⚠ ${n}`);
 
       if (this.mode === "draft") {
         await scheduler.step("before Save draft");
         await guard();
+        if (!onPlanForm()) throw new Error(`the browser left the listing form before Save draft (now at ${page.url()})`);
         const draft = report.captcha ? { clicked: false, note: null } : await clickSaveDraft(page);
         const notes = [...report.notes, ...(draft.note ? [draft.note] : [])];
         if (!draft.clicked) return { result: withFields(result(plan, true, "filled", "Form filled; no Save draft button found — save or discard manually", notes)), listed: false, touched: true, stopped: false, failure: null };
@@ -595,20 +683,31 @@ export class VintedPlaywrightLister implements ListingAdapter {
       // Assisted: stop before the final Upload click.
       formFilled = true;
       await setQ(id, "filled");
-      await installPublishClickWatch(page, PUBLISH_BUTTON_RE);
       await setQ(id, "awaiting-confirm");
       let decision: ListingDecision | "detected" | "closed" | "timeout" | "left";
       let proof: string | null = null;
       let allowApprove = true;
+      let refills = 0;
+      // Auto-submit only clicks Upload on a complete form; otherwise the human finishes it (and may approve then).
+      const autoBlockers = (r: FillReport): string[] => {
+        const out: string[] = [];
+        if (r.captcha) out.push("a CAPTCHA was showing");
+        if (r.loggedOut) out.push("you appear to be logged out");
+        const bad = r.fields.filter((f) => f.status === "missing" || f.status === "failed").map((f) => f.field);
+        if (bad.length) out.push(`not filled: ${bad.join(", ")}`);
+        return out;
+      };
+      let blockers = autoSubmit ? autoBlockers(report) : [];
+      if (blockers.length) log(`  ⏸  Auto-submit paused for this listing (${blockers.join("; ")}): complete it in the browser and click Upload yourself, or approve it once fixed.`);
       for (;;) {
-        if (autoSubmit) decision = allowApprove ? "approve" : await this.awaitHuman(plan, page, controller, config, false).then((d) => d.decision);
+        if (autoSubmit && allowApprove && !blockers.length) decision = "approve";
         else if (this.opts.confirm) {
           controller.update({ state: "awaiting-confirm", message: `Review "${plan.fields.title}" in the browser, then click Upload yourself.` });
           const d = await this.opts.confirm(plan, page);
           decision = d === "submitted" ? "clicked" : d === "abort" ? "stop" : "skip";
         } else {
           log("  ⏸  Review the form in the browser, fix anything flagged, then click Upload yourself (or approve it in the queue UI / terminal).");
-          const d = await this.awaitHuman(plan, page, controller, config, allowApprove);
+          const d = await this.awaitHuman(plan, page, controller, config, allowApprove, { observe, challengeCleared: discardSignals });
           decision = d.decision;
           proof = d.proof;
         }
@@ -616,12 +715,33 @@ export class VintedPlaywrightLister implements ListingAdapter {
         if (decision === "approve") {
           await scheduler.step("before Upload");
           await guard();
+          // Right before the click: still this listing's form, still filled?
+          if (!onPlanForm()) return settleLeft();
+          if (!(await formIntact(report))) {
+            if (await clicks.clicked()) return settleLeft();
+            if (refills >= MAX_FILL_ATTEMPTS - 1) {
+              log("  ⚠ The form keeps losing its contents — please fill it and click Upload yourself in the browser.");
+              allowApprove = false;
+              continue;
+            }
+            refills++;
+            log("  ↪ The listing form lost its contents — opening it again and refilling before any submission");
+            formFilled = false;
+            await setQ(id, "filling");
+            await openForm();
+            report = await fillForm();
+            await guard();
+            formFilled = true;
+            await setQ(id, "awaiting-confirm");
+            blockers = autoSubmit ? autoBlockers(report) : [];
+            if (blockers.length) log(`  ⏸  Auto-submit paused for this listing (${blockers.join("; ")}): complete it in the browser.`);
+            continue;
+          }
           const hit = await resolveSelector(page, publishButtonSelectors(), { timeout: 3000 });
           const text = hit ? ((await hit.locator.innerText().catch(() => "")) || (await hit.locator.getAttribute("aria-label").catch(() => "")) || "").trim() : "";
           if (!hit || !isPublishButtonText(text)) {
             log(`  ⚠ Could not find the Upload button${hit ? ` (matched "${text}", which doesn't look like Upload)` : ""} — please click Upload yourself in the browser.`);
-            allowApprove = false;
-            if (autoSubmit && !hit) return settleUnverified("Upload button not found for auto-submit", { failure: { reason: "Upload button not found", retryAfterMs: 0 } });
+            allowApprove = false; // auto-submit falls back to waiting for the human
             continue;
           }
           controller.check();
@@ -632,16 +752,11 @@ export class VintedPlaywrightLister implements ListingAdapter {
           await hit.locator.click();
           const ok = await verifySubmitted();
           if (ok) return finishListed("tool", ok);
-          const sigs = monitor.take();
-          const failure = sigs.length ? { reason: `HTTP ${sigs[0]!.status} after Upload`, retryAfterMs: sigs[0]!.retryAfterMs } : { reason: "no success signal after Upload", retryAfterMs: 0 };
+          const failure = pendingFailure() ?? { reason: "no success signal after Upload", retryAfterMs: 0 };
           return finishUncertain(`Upload was clicked but no success signal appeared within ${config.submitVerifySec} s (${failure.reason}). Check your Vinted listings, then mark it listed / not listed.`, { failure });
         }
         if (decision === "detected") return finishListed("user", proof ?? page.url());
-        if (decision === "left") {
-          const ok = await verifySubmitted();
-          if (ok) return finishListed("user", ok);
-          return finishUncertain(`The browser left the listing form (now at ${page.isClosed() ? "a closed tab" : page.url()}) without a recognised success signal: Upload may have been clicked. Check your Vinted listings, then mark it listed / not listed.`);
-        }
+        if (decision === "left") return settleLeft();
         if (decision === "clicked") {
           controller.update({ state: "submitting", message: `Waiting for Vinted to confirm "${plan.fields.title}"…` });
           const ok = await verifySubmitted();
@@ -653,15 +768,31 @@ export class VintedPlaywrightLister implements ListingAdapter {
           return settleUnverified("Stopped by user", { stopped: true });
         }
         if (decision === "timeout") return settleUnverified(`No confirmation within ${config.confirmTimeoutMin} min; skipped`, { skipped: true });
-        if (decision === "closed") return settleUnverified("Browser tab closed; skipped", { skipped: true });
+        if (decision === "closed") return settleUnverified("Browser tab closed before the outcome was known", { skipped: true });
         return settleUnverified("Skipped by user", { skipped: true });
       }
-    } catch (err) {
-      if (err instanceof RunStoppedError || controller.stopped) return settleUnverified(stopReasonOf(controller.signal) || errorMessage(err), { stopped: true });
-      const retryAfterMs = err instanceof BackoffSignalError ? err.retryAfterMs : 0;
-      const reason = err instanceof BackoffSignalError ? err.message : `error: ${errorMessage(err)}`;
-      log(`  ✖ ${id}: ${reason}`);
-      return settleUnverified(reason, { failure: { reason, retryAfterMs } });
+    };
+
+    try {
+      let outcome: ItemOutcome;
+      try {
+        outcome = await run();
+      } catch (err) {
+        if (err instanceof RunStoppedError || controller.stopped) outcome = await settleUnverified(stopReasonOf(controller.signal) || errorMessage(err), { stopped: true });
+        else {
+          const retryAfterMs = err instanceof BackoffSignalError ? err.retryAfterMs : 0;
+          const reason = err instanceof BackoffSignalError ? err.message : `error: ${errorMessage(err)}`;
+          log(`  ✖ ${id}: ${reason}`);
+          outcome = await settleUnverified(reason, { failure: { reason, retryAfterMs } });
+        }
+      }
+      // Error / rate-limit responses seen on any path (also after a manual Upload or a verified success) still back off.
+      const leftover = pendingFailure();
+      if (leftover && !outcome.failure) {
+        log(`  ↻ ${id}: ${leftover.reason} — backing off before the next listing`);
+        outcome = { ...outcome, failure: leftover };
+      }
+      return outcome;
     } finally {
       monitor.detach();
       controller.update({ currentItemId: null, currentItemTitle: null });
@@ -679,6 +810,7 @@ export class VintedPlaywrightLister implements ListingAdapter {
     controller: ListingRunController,
     config: PacingConfig,
     canApprove: boolean,
+    hooks: { observe: (probe: PageProbe) => void; challengeCleared: () => void },
   ): Promise<{ decision: ListingDecision | "detected" | "closed" | "timeout" | "left"; proof: string | null }> {
     const det = config.detection;
     const local = new AbortController();
@@ -697,13 +829,16 @@ export class VintedPlaywrightLister implements ListingAdapter {
         if (page.isClosed()) return { decision: "closed" as const, proof: null };
         const proof = await detectListingSuccess(page, plan.url, det);
         if (proof) return { decision: "detected" as const, proof };
-        const ch = (await probePage(page, det, [plan.fields.title, plan.fields.description])).challenge;
+        const probe = await probePage(page, det, [plan.fields.title, plan.fields.description]);
+        const ch = probe.challenge;
+        if (!ch) hooks.observe(probe);
         // Left the form for an unrecognised page (not a challenge): Upload may have been clicked → never "skipped".
-        if (!ch && !onForm(page)) {
+        if (!ch && !onForm(page) && !sameUrl(page.url(), plan.url)) {
           leftSince ??= Date.now();
           if (Date.now() - leftSince >= 5000) return { decision: "left" as const, proof: page.url() };
         } else leftSince = null;
         if ((ch?.evidence ?? null) !== shown) {
+          if (shown && !ch) hooks.challengeCleared(); // the challenge's own error responses are not failures
           shown = ch?.evidence ?? null;
           controller.update({ handover: ch ? { kind: ch.kind, evidence: ch.evidence } : null, message: ch ? `A ${ch.kind} page is showing (${ch.evidence}): handle it yourself in the browser. video-2-vinted never solves or bypasses it.` : `Filled "${plan.fields.title}". Review it and click Upload yourself.` });
         }

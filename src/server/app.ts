@@ -54,8 +54,8 @@ import { detectBrowser } from "../listers/browser.js";
 import { runLister } from "../listers/run.js";
 import type { ListingAdapter } from "../listers/types.js";
 import { ListingRunController, idlePacingStatus } from "../listers/controller.js";
-import { PacingLedger, loadPacingConfig, pacingConfigPath, readPacingConfigFile, savePacingConfig } from "../listers/pacing.js";
-import { ListingQueue, acquireListingLock } from "../listers/queue.js";
+import { idlePacingSnapshot, loadPacingConfig, pacingConfigPath, readPacingConfigFile, savePacingConfig } from "../listers/pacing.js";
+import { ListingQueue, acquireListingLock, loadQueueForReview } from "../listers/queue.js";
 import { AppError, errorMessage } from "../util/errors.js";
 import { nowIso, sessionId as newSessionId, shortId } from "../util/misc.js";
 import { VERSION } from "../version.js";
@@ -261,16 +261,13 @@ export function createApp(opts: AppOptions): Hono {
       new VintedPlaywrightLister({ mode, domain, controller: extras.controller }));
   /** The browser listing run currently / last driven by this server (status, stop, hand-offs). */
   let activeRun: { controller: ListingRunController; jobId: string } | null = null;
+  const isRunning = () => !!activeRun && jobs.get(activeRun.jobId)?.status === "running";
+  /** Live status while a run is active; otherwise recomputed fresh (settings, today's count, persisted waits). */
   const pacingStatus = async (): Promise<PacingStatus> => {
-    if (activeRun) return activeRun.controller.status();
-    const config = await loadPacingConfig(store.dataDir).catch(() => DEFAULT_PACING_CONFIG);
-    return {
-      ...idlePacingStatus(Date.now()),
-      sessionCap: config.sessionCap,
-      dailyCap: config.dailyCap,
-      maxConsecutiveFailures: config.backoff.maxConsecutiveFailures,
-      todayCount: await new PacingLedger(store.dataDir).count(Date.now()),
-    };
+    if (activeRun && isRunning()) return activeRun.controller.status();
+    const last = activeRun?.controller.status();
+    const lastRun = last ? { state: last.state, message: last.message, stopReason: last.stopReason ?? (last.state === "stopped" ? last.message : null), sessionId: last.sessionId } : null;
+    return idlePacingSnapshot(store.dataDir, Date.now(), idlePacingStatus(Date.now()), lastRun);
   };
   const runningController = () => {
     if (!activeRun || jobs.get(activeRun.jobId)?.status !== "running") throw new AppError("No browser listing run is active", 409, "not_running");
@@ -683,7 +680,7 @@ export function createApp(opts: AppOptions): Hono {
   /** Pacing status of the active (or last) browser run; when idle: today's count vs. the caps. */
   app.get("/api/listing/status", async (c) => {
     const status = await pacingStatus();
-    const running = !!activeRun && jobs.get(activeRun.jobId)?.status === "running";
+    const running = isRunning();
     return c.json({
       status,
       jobId: activeRun?.jobId ?? null,
@@ -735,8 +732,9 @@ export function createApp(opts: AppOptions): Hono {
   app.get("/api/sessions/:id/queue", async (c) => {
     const id = c.req.param("id");
     await store.get(id);
-    const queue = await ListingQueue.load(store, id);
-    return c.json({ queue: queue.snapshot() });
+    // Entries left in flight by a crashed / killed run become "uncertain" (resolvable) as soon as no run is active.
+    const { queue, recovered } = await loadQueueForReview(store, id);
+    return c.json({ queue: queue.snapshot(), recovered });
   });
 
   /** Resolve a queue entry (typically `uncertain`): `listed` marks the item listed, `not-listed` re-queues it. */
@@ -750,6 +748,7 @@ export function createApp(opts: AppOptions): Hono {
     const lock = await acquireListingLock(store.dataDir, id);
     try {
       const queue = await ListingQueue.load(store, id);
+      await queue.recover(); // we hold the lock: anything still in flight is from a dead run
       const entry = await queue.resolve(itemId, req.resolution);
       const next = await store.update(id, (s) => {
         const it = s.items.find((i) => i.id === itemId)!;
