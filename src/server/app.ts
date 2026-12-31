@@ -8,8 +8,12 @@ import { Hono, type Context } from "hono";
 import { z } from "zod";
 import {
   ConditionSchema,
+  DEFAULT_PACING_CONFIG,
   ExtractOptionsSchema,
   ListingLanguageSchema,
+  PACING_LIMITS,
+  QueueResolutionSchema,
+  type PacingStatus,
   ProviderHintsSchema,
   canonicalDomain,
   resolveLocale,
@@ -49,6 +53,9 @@ import { VINTED_LIST_MODES, VintedPlaywrightLister, type VintedListMode } from "
 import { detectBrowser } from "../listers/browser.js";
 import { runLister } from "../listers/run.js";
 import type { ListingAdapter } from "../listers/types.js";
+import { ListingRunController, idlePacingStatus } from "../listers/controller.js";
+import { PacingLedger, loadPacingConfig, pacingConfigPath, readPacingConfigFile, savePacingConfig } from "../listers/pacing.js";
+import { ListingQueue, acquireListingLock } from "../listers/queue.js";
 import { AppError, errorMessage } from "../util/errors.js";
 import { nowIso, sessionId as newSessionId, shortId } from "../util/misc.js";
 import { VERSION } from "../version.js";
@@ -59,8 +66,11 @@ export interface AppOptions {
   /** Directory with the built React UI (index.html). Auto-detected if omitted. */
   uiDir?: string | null;
   exportDir?: string;
-  /** Override how Vinted listers are created (tests, custom adapters). */
-  listerFactory?: (mode: VintedListMode, domain: string | undefined) => ListingAdapter;
+  /**
+   * Override how Vinted listers are created (tests, custom adapters). Browser modes get the run controller that the
+   * pacing endpoints (status / stop / resume / decision) talk to.
+   */
+  listerFactory?: (mode: VintedListMode, domain: string | undefined, extras: { controller: ListingRunController }) => ListingAdapter;
   /** Override the price-comps helper (tests). Default: from env (offline, or external with offline fallback). */
   priceComps?: PriceCompsProvider;
   log?: (message: string) => void;
@@ -76,7 +86,13 @@ interface ListJob {
   log: string[];
   results: ListerResult[];
   error: string | null;
+  /** Live pacing status of browser runs. */
+  pacing?: PacingStatus;
 }
+
+const ListDecisionSchema = z.object({ itemId: z.string().min(1), decision: z.enum(["approve", "clicked", "skip", "stop"]) }).strict();
+const QueueResolveSchema = z.object({ resolution: QueueResolutionSchema }).strict();
+const PacingConfigPutSchema = z.object({ config: z.record(z.string(), z.unknown()), replace: z.boolean().default(false) }).strict();
 
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -239,7 +255,27 @@ export function createApp(opts: AppOptions): Hono {
   const jobs = new Map<string, ListJob>();
   const reextracting = new Set<string>();
   const makeLister =
-    opts.listerFactory ?? ((mode: VintedListMode, domain: string | undefined) => new VintedPlaywrightLister({ mode, domain }));
+    opts.listerFactory ??
+    ((mode: VintedListMode, domain: string | undefined, extras: { controller: ListingRunController }) =>
+      // The review server never auto-submits: each listing is confirmed in the browser or approved in the queue UI.
+      new VintedPlaywrightLister({ mode, domain, controller: extras.controller }));
+  /** The browser listing run currently / last driven by this server (status, stop, hand-offs). */
+  let activeRun: { controller: ListingRunController; jobId: string } | null = null;
+  const pacingStatus = async (): Promise<PacingStatus> => {
+    if (activeRun) return activeRun.controller.status();
+    const config = await loadPacingConfig(store.dataDir).catch(() => DEFAULT_PACING_CONFIG);
+    return {
+      ...idlePacingStatus(Date.now()),
+      sessionCap: config.sessionCap,
+      dailyCap: config.dailyCap,
+      maxConsecutiveFailures: config.backoff.maxConsecutiveFailures,
+      todayCount: await new PacingLedger(store.dataDir).count(Date.now()),
+    };
+  };
+  const runningController = () => {
+    if (!activeRun || jobs.get(activeRun.jobId)?.status !== "running") throw new AppError("No browser listing run is active", 409, "not_running");
+    return activeRun.controller;
+  };
   const priceComps = () => opts.priceComps ?? createPriceCompsProvider({ env });
   const serialize = (s: Session) => serializeSession(s, env);
   /** Persist explicit locale hints (language / domain / currency) on a freshly ingested session. */
@@ -599,17 +635,19 @@ export function createApp(opts: AppOptions): Hono {
     // Gate before doing anything (also re-checked inside runLister and the adapter itself).
     const current = await store.get(id);
     selectApprovedItems(current, req.itemIds);
+    if (req.mode !== "dry-run" && [...jobs.values()].some((j) => j.status === "running")) {
+      throw new AppError("A browser listing job is already running (the browser profile can only be used once at a time)", 409, "busy");
+    }
+    const controller = new ListingRunController({ sessionId: id, mode: req.mode });
     // Default to the session's chosen domain (then $VINTED_DOMAIN inside the lister).
-    const adapter = makeLister(req.mode, req.domain || current.locale?.domain);
+    const adapter = makeLister(req.mode, req.domain || current.locale?.domain, { controller });
     if (req.mode === "dry-run") {
       const outcome = await runLister(store, id, adapter, { itemIds: req.itemIds, log });
       return c.json({ session: serialize(outcome.session), results: outcome.results });
     }
-    if ([...jobs.values()].some((j) => j.status === "running")) {
-      throw new AppError("A browser listing job is already running (the browser profile can only be used once at a time)", 409, "busy");
-    }
     const job: ListJob = { id: shortId("job-"), sessionId: id, mode: req.mode, status: "running", startedAt: nowIso(), finishedAt: null, log: [], results: [], error: null };
     jobs.set(job.id, job);
+    activeRun = { controller, jobId: job.id };
     void runLister(store, id, adapter, {
       itemIds: req.itemIds,
       log: (m) => {
@@ -624,15 +662,107 @@ export function createApp(opts: AppOptions): Hono {
       .catch((err) => {
         job.error = errorMessage(err);
         job.status = "failed";
+        if (controller.status().state !== "stopped" && controller.status().state !== "done") controller.finish("stopped", `Failed: ${job.error}`);
       })
-      .finally(() => (job.finishedAt = nowIso()));
-    return c.json({ job }, 202);
+      .finally(() => {
+        job.finishedAt = nowIso();
+        job.pacing = controller.status();
+      });
+    return c.json({ job: { ...job, pacing: controller.status() } }, 202);
   });
 
   app.get("/api/jobs/:jobId", (c) => {
     const job = jobs.get(c.req.param("jobId"));
     if (!job) throw new AppError("Job not found", 404, "not_found");
-    return c.json({ job });
+    const live = activeRun?.jobId === job.id ? activeRun.controller.status() : job.pacing;
+    return c.json({ job: { ...job, ...(live ? { pacing: live } : {}) } });
+  });
+
+  /* ---------- Safe pacing: live status, stop, hand-offs ---------- */
+
+  /** Pacing status of the active (or last) browser run; when idle: today's count vs. the caps. */
+  app.get("/api/listing/status", async (c) => {
+    const status = await pacingStatus();
+    const running = !!activeRun && jobs.get(activeRun.jobId)?.status === "running";
+    return c.json({
+      status,
+      jobId: activeRun?.jobId ?? null,
+      running,
+      awaitingDecisionFor: running ? activeRun!.controller.awaitingDecisionFor : null,
+      waitingForHandover: running ? activeRun!.controller.waitingForHandover : false,
+    });
+  });
+
+  /** Stop the run: interrupts any wait at once; queue state is preserved (nothing in flight is re-listed). */
+  app.post("/api/listing/stop", (c) => {
+    const ctl = runningController();
+    ctl.stop("Stopped from the review UI");
+    return c.json({ status: ctl.status() });
+  });
+
+  /** The user handled the CAPTCHA / verification / login in the browser: continue (detection re-checks first). */
+  app.post("/api/listing/resume", (c) => {
+    const ctl = runningController();
+    if (!ctl.resume()) throw new AppError("The run is not waiting for a handover", 409, "not_waiting");
+    return c.json({ status: ctl.status() });
+  });
+
+  /** Decide about the filled listing awaiting confirmation: approve (tool clicks Upload), clicked, skip, stop. */
+  app.post("/api/listing/decision", async (c) => {
+    const req = ListDecisionSchema.parse(await jsonBody(c));
+    const ctl = runningController();
+    if (!ctl.decide(req.itemId, req.decision)) throw new AppError(`Item ${req.itemId} is not awaiting confirmation`, 409, "not_waiting");
+    return c.json({ status: ctl.status() });
+  });
+
+  app.get("/api/pacing/config", async (c) =>
+    c.json({
+      config: await loadPacingConfig(store.dataDir),
+      stored: await readPacingConfigFile(pacingConfigPath(store.dataDir)),
+      defaults: DEFAULT_PACING_CONFIG,
+      limits: PACING_LIMITS,
+      file: pacingConfigPath(store.dataDir),
+    }),
+  );
+
+  /** Save pacing settings (merged over the stored file unless `replace`). Applies to the next run. */
+  app.put("/api/pacing/config", async (c) => {
+    const req = PacingConfigPutSchema.parse(await jsonBody(c));
+    const config = await savePacingConfig(store.dataDir, req.config, { replace: req.replace });
+    return c.json({ config, defaults: DEFAULT_PACING_CONFIG, limits: PACING_LIMITS, file: pacingConfigPath(store.dataDir) });
+  });
+
+  app.get("/api/sessions/:id/queue", async (c) => {
+    const id = c.req.param("id");
+    await store.get(id);
+    const queue = await ListingQueue.load(store, id);
+    return c.json({ queue: queue.snapshot() });
+  });
+
+  /** Resolve a queue entry (typically `uncertain`): `listed` marks the item listed, `not-listed` re-queues it. */
+  app.post("/api/sessions/:id/queue/:itemId/resolve", async (c) => {
+    const id = c.req.param("id");
+    const itemId = c.req.param("itemId");
+    const req = QueueResolveSchema.parse(await jsonBody(c));
+    const session = await store.get(id);
+    if (!session.items.some((i) => i.id === itemId)) throw new AppError(`Item not found: ${itemId}`, 404, "not_found");
+    // Never edit a queue that a running job (here or in a CLI) holds in memory.
+    const lock = await acquireListingLock(store.dataDir, id);
+    try {
+      const queue = await ListingQueue.load(store, id);
+      const entry = await queue.resolve(itemId, req.resolution);
+      const next = await store.update(id, (s) => {
+        const it = s.items.find((i) => i.id === itemId)!;
+        if (req.resolution === "listed" && it.status === "approved") {
+          it.status = "listed";
+          it.updatedAt = nowIso();
+        }
+        s.logs.push({ at: nowIso(), level: "info", event: "queue:resolve", message: `Queue: ${itemId} marked ${req.resolution} by the user`, itemId });
+      });
+      return c.json({ entry, queue: queue.snapshot(), session: serialize(next) });
+    } finally {
+      await lock.release();
+    }
   });
 
   app.get("/api/sessions/:id/frames/:filename", async (c) => {

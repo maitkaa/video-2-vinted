@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { chromium } from "playwright-core";
-import { ExportAdapter, VintedPlaywrightLister, browserCandidates, buildListingPlan, detectBrowser, runLister } from "../src/listers/index.js";
+import { ExportAdapter, VintedPlaywrightLister, abortableSleep, browserCandidates, buildListingPlan, detectBrowser, runLister, type PacingClock } from "../src/listers/index.js";
 import { WorkspaceStore } from "../src/store/store.js";
 import { applyItemPatch } from "../src/store/operations.js";
 import { UnapprovedItemError } from "../src/util/errors.js";
@@ -141,7 +141,7 @@ const FAKE_FORM = `<!doctype html><html><body>
   ${["catalog", "brand", "size", "condition"].map((k) => `<div class="dd"><input data-testid="${k}-select-dropdown-input" name="${k}" readonly><ul hidden></ul></div>`).join("")}
   <input data-testid="price-input--input" name="price">
   <button type="button" data-testid="upload-form-save-draft-button">Save draft</button>
-  <button type="button" data-testid="upload-form-save-button" onclick="window.__published = true">Upload</button>
+  <button type="button" data-testid="upload-form-save-button" onclick="window.__published = true; location.href = '/items/4242-test-item'">Upload</button>
 </form>
 <script>
   const OPTIONS = { catalog: ["Women", "Clothing", "Dresses"], brand: ["Acme", "Zara"], size: ["S", "M", "L"], condition: ["New with tags", "Very good", "Good"] };
@@ -165,6 +165,8 @@ const FAKE_FORM = `<!doctype html><html><body>
 </script></body></html>`;
 
 const browserPath = detectBrowser();
+/** Real time, but pacing waits (step delays, listing gaps, backoff) are capped at a few ms. */
+const fastClock: PacingClock = { now: () => Date.now(), sleep: (ms, signal) => abortableSleep(Math.min(ms, 5), signal), random: Math.random };
 
 describe.skipIf(!browserPath)("Vinted Playwright lister — real headless browser against a fake form", () => {
   let server: Server;
@@ -197,7 +199,7 @@ describe.skipIf(!browserPath)("Vinted Playwright lister — real headless browse
   it("draft mode fills photos, text fields and dropdowns, then saves a draft (never publishes)", async () => {
     await approve(["it-0"]);
     const logs: string[] = [];
-    const lister = new VintedPlaywrightLister({ mode: "draft", domain: base, profileDir: path.join(dir, "p1"), launch });
+    const lister = new VintedPlaywrightLister({ mode: "draft", domain: base, profileDir: path.join(dir, "p1"), launch, clock: fastClock });
     const { results } = await runLister(store, SID, lister, { log: (m) => logs.push(m) });
     expect(results[0]).toMatchObject({ ok: true, status: "draft_saved" });
     await new Promise((r) => setTimeout(r, 200));
@@ -222,10 +224,14 @@ describe.skipIf(!browserPath)("Vinted Playwright lister — real headless browse
       domain: base,
       profileDir: path.join(dir, "p2"),
       launch,
+      clock: fastClock,
       confirm: async (plan, page) => {
         // The form is filled but NOT submitted when we get control.
         seen.push({ title: await page.locator('[name="title"]').inputValue(), published: await page.evaluate(() => (globalThis as any).__published ?? false) });
-        return plan.itemId === "it-1" ? "submitted" : "skip";
+        if (plan.itemId !== "it-1") return "skip";
+        // The human clicks Upload; the lister only marks it listed after seeing the success page.
+        await page.getByTestId("upload-form-save-button").click();
+        return "submitted";
       },
     });
     const { results, session: after } = await runLister(store, SID, lister);

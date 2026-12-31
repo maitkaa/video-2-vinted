@@ -368,7 +368,8 @@ details summary {
 .st-planned,
 .st-exported,
 .st-draft_saved,
-.st-submitted_by_user {
+.st-submitted_by_user,
+.st-submitted_auto {
   background: color-mix(in srgb, var(--ok) 18%, transparent);
   color: var(--ok);
 }
@@ -385,6 +386,90 @@ details summary {
 .badge.unsaved {
   background: color-mix(in srgb, var(--accent) 18%, transparent);
   color: var(--accent);
+}
+
+/* ---------- safe pacing ---------- */
+.st-uncertain,
+.q-uncertain,
+.pstate-handover,
+.pstate-backoff {
+  background: color-mix(in srgb, var(--warn) 22%, transparent);
+  color: var(--warn);
+}
+.q-listed,
+.pstate-done {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent);
+}
+.q-failed,
+.pstate-stopped {
+  background: color-mix(in srgb, var(--bad) 16%, transparent);
+  color: var(--bad);
+}
+.pstate-running,
+.pstate-waiting,
+.pstate-awaiting-confirm,
+.pstate-submitting {
+  background: color-mix(in srgb, var(--brand) 18%, transparent);
+  color: var(--brand);
+}
+.pacing-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.pacing-head .spacer {
+  flex: 1;
+}
+.pacing-msg {
+  margin: 8px 0 0;
+}
+.pacing .countdown {
+  font-variant-numeric: tabular-nums;
+}
+.pacing .handover,
+.pacing .uncertain {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.pacing .uncertain {
+  display: block;
+}
+.pacing ul {
+  list-style: none;
+  padding: 0;
+  margin: 6px 0 0;
+}
+.pacing li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  padding: 3px 0;
+}
+.pacing .queue {
+  margin-top: 8px;
+}
+.pacing-settings {
+  margin-top: 12px;
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+.pacing-settings label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.pacing-settings textarea {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.8rem;
 }
 
 /* ---------- item cards ---------- */

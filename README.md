@@ -24,6 +24,7 @@
 - 💡 **Price comps**: an offline reference table that always works, plus an optional external provider of your own. Shown next to the price, never applied behind your back
 - 🛡️ **Hard approval gate** in the API *and* in every lister and the preview: nothing unapproved is ever exported, previewed or listed
 - 🛍️ **Assisted Vinted listing** via Playwright with your own logged-in browser profile, with **resilient fallback selectors** and a per-field fill report. Or **export** folders for manual upload
+- 🐢 **[Safe pacing](#safe-pacing)**: human-paced delays, per-run and daily caps, backoff on rate limits, a hand-over to you on any CAPTCHA / verification, per-listing confirmation, and a resumable queue that never double-lists
 - 💾 Everything stays on your machine in a plain JSON workspace
 
 > Not affiliated with or endorsed by Vinted. Read [Vinted Terms of Service & safety](#vinted-terms-of-service--safety) before using the browser lister.
@@ -183,7 +184,9 @@ Global option: `--data-dir <dir>` (default `$VIDEO_2_VINTED_DATA_DIR` or `./.vid
 | `price` | [Price suggestions](#price-comps) for a session's items (stored, not applied), or free-form | `--session`, `--items`, `--apply` (only prices you haven't edited), `--json`; free-form: `--category`, `--brand`, `--condition`, `--currency`, `--domain` |
 | `review` | Start the local API + review UI ([keyboard triage](#keyboard-shortcuts), [frame picker](#frame-picker)) | `--port 5174`, `--host 127.0.0.1`, `--no-open` |
 | `login` | Open a visible browser on the Vinted domain to log in once (Google/Apple/2FA fine) | `--domain`, `--profile-dir`, `--browser` |
-| `list` | List **approved** items on Vinted | `--session`, `--mode assisted\|draft\|dry-run` (default `assisted`), `--domain`, `--items`, `--profile-dir`, `--browser`, `--json`, `--preview` + `--out <dir>` (dry-run only: also write the [visual preview](#visual-dry-run-preview)) |
+| `list` | List **approved** items on Vinted, [safely paced](#safe-pacing) | `--session`, `--mode assisted\|draft\|dry-run` (default `assisted`), `--domain`, `--items`, `--profile-dir`, `--browser`, `--json`, `--preview` + `--out <dir>` (dry-run only: also write the [visual preview](#visual-dry-run-preview)); pacing: `--step-delay 0.6-2.5`, `--listing-gap 60-180`, `--session-cap 20`, `--daily-cap 40`, `--max-failures 3`, `--backoff-base 60`, `--backoff-max 900`, `--backoff-factor 2`, `--backoff-jitter 0.3`, `--confirm-timeout 30`, `--handover-timeout 30`, `--no-response-checks`, `--pacing-config <file>`, `--auto-submit` (off by default) |
+| `pacing` | Show or change the stored [safe-pacing settings](#safe-pacing) (`<data-dir>/pacing.json`) | `--set key=value…` (e.g. `dailyCap=30 stepDelaySec.min=1`), `--reset`, `--json` |
+| `queue` | Show a session's persistent listing queue; resolve uncertain items | `--session`, `--resolve <itemId>=listed\|not-listed…`, `--json` |
 | `preview` | [Visual dry-run preview](#visual-dry-run-preview) of **approved** items: `preview.html` (self-contained) + `preview.json` showing exactly what would be filled into the Vinted form. Never opens a browser on Vinted or contacts it | `--session`, `--items`, `--domain`, `--out` (default `exports/<sessionId>/preview`), `--json`, `--screenshot` (fill a **local mock form** in headless Chrome and save a PNG per item), `--browser` |
 | `export` | Export **approved** items to `exports/<sessionId>/<NN>-<slug>/` | `--session`, `--out ./exports`, `--items`, `--keep-status` |
 | `status` | List sessions, or the items of one session (photo and label-crop counts) | `--session`, `--json` |
@@ -193,10 +196,10 @@ Global option: `--data-dir <dir>` (default `$VIDEO_2_VINTED_DATA_DIR` or `./.vid
 | Mode | Browser | What happens |
 |---|---|---|
 | `dry-run` | none | Validates approved items, checks every photo file exists, prints the structured plan for `<domain>/items/new`. Add `--preview` for the [visual preview](#visual-dry-run-preview) |
-| `assisted` *(default)* | visible | Uploads photos, fills title/description/price, best-effort category/brand/size/condition, then **pauses**. You fix anything flagged, solve any CAPTCHA, click **Upload** yourself, and confirm in the terminal (`Enter` = uploaded, `s` = skip, `q` = stop). Confirmed items become `listed`. |
-| `draft` | visible | Fills the form and clicks **Save draft** if it exists. Never publishes: a matched button whose text looks like "Upload"/"Publish" is refused. |
+| `assisted` *(default)* | visible | Uploads photos, fills title/description/price, best-effort category/brand/size/condition (paced), then **stops before Upload**. You fix anything flagged and click **Upload** yourself, or approve that one listing (terminal: `Enter` = I clicked Upload, `u` = click Upload for me, `s` = skip, `q` = stop; or the buttons in the review UI). An item becomes `listed` only after a **success signal** (the browser lands on the new item's page or a confirmation shows). |
+| `draft` | visible | Fills the form (paced) and clicks **Save draft** if it exists. Never publishes: a matched button whose text looks like "Upload"/"Publish" is refused. |
 
-From the web UI, assisted/draft runs as a background job: an item counts as submitted when the tab leaves `/items/new`, and as skipped if you close the tab.
+From the web UI, assisted/draft runs as a background job with the same pacing; the **Safe pacing** panel shows its status and the approve / skip / stop buttons. Closing the tab skips the item.
 
 ### Selector resilience
 
@@ -209,7 +212,35 @@ Vinted changes its markup, so each form field has an **ordered fallback selector
 5. `name` attribute, then `id` (exact, then partial)
 6. visible text (dropdowns only)
 
-Every poll checks the candidates in priority order, so the best available selector wins. Each browser result carries a **per-field fill report** (`results[].fields`: `field`, `status` = `filled` / `selected` / `missing` / `failed` / `skipped`, the `strategy` and `selector` that matched, and a `note`), plus plain-language notes for manual completion, such as "price: field not found — please fill it manually: 12.00", "title: filled via fallback selector (role) — double-check it" and "Complete by hand: brand, price. Then review everything and click Upload yourself." If a **CAPTCHA or bot check** is showing, nothing is filled and you are asked to take over. The tool never tries to solve or bypass it, and it never clicks the final Upload/publish button.
+Every poll checks the candidates in priority order, so the best available selector wins. Each browser result carries a **per-field fill report** (`results[].fields`: `field`, `status` = `filled` / `selected` / `missing` / `failed` / `skipped`, the `strategy` and `selector` that matched, and a `note`), plus plain-language notes for manual completion, such as "price: field not found — please fill it manually: 12.00", "title: filled via fallback selector (role) — double-check it" and "Complete by hand: brand, price. Then review everything and click Upload yourself." If a **CAPTCHA or bot check** is showing, the run [hands over](#safe-pacing) to you. The tool never tries to solve or bypass it. The form filler never clicks the final Upload/publish button; only your explicit per-listing approval (or the opt-in `--auto-submit` flag) does.
+
+## Safe pacing
+
+Browser runs (assisted / draft) are paced to protect your account and Vinted. This is **protective pacing, not evasion**: no fingerprint spoofing, no stealth tricks, no CAPTCHA solving. You stay in control: every listing waits for you before Upload by default. Vinted's terms discourage automation (see [below](#vinted-terms-of-service--safety)); if in doubt, use `export`.
+
+- **Human pacing.** A random delay between form steps and a longer random gap between listings (time you spend reviewing counts toward the gap).
+- **Caps.** At most `sessionCap` listings per run and `dailyCap` per local calendar day. Submitted, saved-as-draft and uncertain listings count. The daily count is persisted in `<data-dir>/pacing-state.json` and resets at local midnight.
+- **Backoff.** Errors, first-party HTTP **429 / 403 / 5xx** responses (document / XHR / fetch only) and "too many requests" style messages on the page fail the item and trigger exponential backoff with jitter (`Retry-After` is honoured). After `maxConsecutiveFailures` in a row the run stops with a clear message. Third-party trackers / ads / CDNs, harmless telemetry URLs, static assets and **text you wrote** (title, description) never count.
+- **Handover.** On a CAPTCHA widget, a challenge iframe, a verification / 2FA page or a login page, the run **pauses** and tells you (terminal prompt or the UI) to handle it yourself in the open browser. It resumes only after you confirm, and re-checks the page first. It never touches the challenge. This applies to `--auto-submit` too. An unconfirmed handover stops the run after `handoverTimeoutMin`.
+- **You confirm each listing.** Assisted mode stops before the final Upload click. Either click Upload in the browser, or approve it in the queue UI / terminal so the tool clicks it for you, paced. `--auto-submit` (CLI only, **off by default**, never offered by the review UI) skips the per-listing question but keeps every delay, cap, backoff and handover.
+- **Resumable queue.** Each item's state is persisted in `sessions/<id>/listing-queue.json`: `pending`, `filling`, `filled`, `awaiting-confirm`, `submitting`, `listed`, `failed`, `skipped`, `uncertain`. The intent to submit is written **before** the tool clicks Upload. After a crash, Ctrl+C or restart, `listed` items are never touched again. Anything left in flight, and any Upload without a success signal, becomes **`uncertain`**: it is never resubmitted automatically. Resolve it in the UI or with `queue --resolve <itemId>=listed|not-listed`. Only one listing run per workspace can hold `<data-dir>/listing.lock` at a time (CLI and review server alike).
+- **Stop.** The UI ⏹ Stop button (or Ctrl+C in the terminal) interrupts any wait at once and saves the queue. A form that was waiting for you goes back to `pending` (or `uncertain` if Upload was already clicked).
+
+| Setting (`pacing.json` key) | Default | CLI flag |
+|---|---|---|
+| `stepDelaySec` `{min,max}` | 0.6–2.5 s (min 0.2) | `--step-delay 0.6-2.5` |
+| `listingGapSec` `{min,max}` | 60–180 s (min 10) | `--listing-gap 60-180` |
+| `sessionCap` | 20 per run | `--session-cap` |
+| `dailyCap` | 40 per day | `--daily-cap` |
+| `backoff.baseSec` / `factor` / `maxSec` / `jitter` | 60 s / ×2 / 900 s / ±30 % | `--backoff-base` / `--backoff-factor` / `--backoff-max` / `--backoff-jitter` |
+| `backoff.maxConsecutiveFailures` | 3 | `--max-failures` |
+| `confirmTimeoutMin` | 30 (then the item is skipped) | `--confirm-timeout` |
+| `handoverTimeoutMin` | 30 (then the run stops) | `--handover-timeout` |
+| `submitVerifySec` | 45 (wait for the success signal after Upload) | — |
+| `detection.responses` / `statusCodes` / `serverErrors` | on / `[403, 429]` / 5xx on | `--no-response-checks` |
+| `detection.firstPartyHosts`, `ignoreUrlPatterns`, `rateLimitTexts`, `captchaSelectors`, `challengeFramePatterns`, `verificationUrlPatterns`, `loginUrlPatterns`, `verificationTexts`, `successUrlPatterns`, `successSelectors` | built-in heuristic lists (case-insensitive regex sources / CSS selectors; `pacing --json` prints them) | — |
+
+Settings are layered: built-in defaults ← `<data-dir>/pacing.json` (written by `pacing --set` or the UI's ⚙ Pacing settings; only values you change are stored) ← `--pacing-config <file>` ← CLI flags. Values below the floors are rejected. The review UI shows the state (running / waiting / backing off / paused / waiting for your confirmation), a countdown to the next action, today's count against the daily cap, the queue, and Stop.
 
 ## Review UI
 
@@ -410,7 +441,13 @@ For UI development, `pnpm dev` runs the API (watch mode) on `:5174` and the Vite
 | `POST /api/sessions/:id/items/merge` | `{ itemIds: [a, b] }` (adjacent items only; the merged selection is capped at `photoCap`) |
 | `POST /api/sessions/:id/export` | Export approved items (`{ itemIds?, keepStatus? }`); **400** if none are approved or any requested item isn't |
 | `POST /api/sessions/:id/list` | `{ mode: dry-run\|assisted\|draft, domain?, itemIds? }` (domain defaults to the session's); same gate. Dry-run returns the plan (with taxonomy and localized labels), browser modes return `202 { job }` |
-| `GET /api/jobs/:jobId` | Poll a browser listing job |
+| `GET /api/jobs/:jobId` | Poll a browser listing job (includes the live `pacing` status) |
+| `GET /api/listing/status` | [Safe-pacing](#safe-pacing) status: `state`, `message`, `nextActionAt` + `now` (countdown), `waitReason`, `todayCount`/`dailyCap`, `sessionCount`/`sessionCap`, `consecutiveFailures`, `handover`, `stopReason`; plus `running`, `awaitingDecisionFor`, `waitingForHandover` |
+| `POST /api/listing/stop` | Stop the active run (interrupts waits at once; queue state kept). 409 if none is running |
+| `POST /api/listing/resume` | Confirm you handled the CAPTCHA / verification / login in the browser (detection re-checks before continuing) |
+| `POST /api/listing/decision` | `{ itemId, decision: approve\|clicked\|skip\|stop }` for the listing awaiting confirmation (`approve` = click Upload for me, paced and verified) |
+| `GET /api/pacing/config` · `PUT /api/pacing/config` | Effective pacing settings + `stored`, `defaults`, `limits` · `{ config: {…partial}, replace? }` (validated; invalid → 400) |
+| `GET /api/sessions/:id/queue` · `POST /api/sessions/:id/queue/:itemId/resolve` | Persistent listing queue · `{ resolution: listed\|not-listed }` (409 while a listing run holds the lock) |
 | `POST /api/sessions/:id/triage` | `{ itemId, action: approve\|reject\|pending, fields? }`: one keyboard-triage step through the **same approval gate** as `PATCH` (**422 `not_approvable`** with the reasons, photo cap included) → `{ session, nextItemId, progress }` (`nextItemId` = next pending item, wrapping; `null` when none is left) |
 | `GET /api/sessions/:id/items/:itemId/frames` | Frame picker view: every candidate frame with `sharpness`, `sharpnessRank`, `sharpnessLabel` ("sharpest", "#2 of 5", "soft · …"), `originalFilename` / `processedFilename` / `activeVariant`, `isLabelCrop`, `selected` / `photoNumber`, `canSelect`, plus `cap`, `selectedCount`, `atCap`, `overCap`, `locked` |
 | `POST /api/sessions/:id/items/:itemId/frames/select` | `{ frameIds, reorder? }`: replace the photo selection in one step (swap photos at the cap); more than `photoCap` → **422 `photo_cap`**. Frames are only (de)selected / reordered, never deleted |
@@ -436,13 +473,16 @@ src/
   pricing/    PriceCompsProvider: offline reference table, optional external HTTP provider, fallback, session helpers
   listers/    ListingAdapter interface, Export adapter, listing plan, Playwright Vinted lister with ordered fallback
               selectors (selectors.ts), visual dry-run preview (preview.ts), local mock form (fixture-form.ts),
-              runner (gate + status updates)
+              runner (gate + status updates), safe pacing: scheduler/caps/backoff/config (pacing.ts), persistent
+              queue + listing lock (queue.ts), detection heuristics (detection.ts), run controller (controller.ts)
   server/     Hono REST API + static UI serving (@hono/node-server)
   cli/        commander CLI
 web/          React + Vite review UI (keyboard.ts = pure shortcut logic, FramePicker, PreviewPanel)
 tests/        Vitest: real ffmpeg pipeline + photo processing, batches/re-extract, providers, REST API, listers and selector
               fallbacks (headless Chrome against local mock forms, never Vinted), preview, triage, frame picker, photo cap,
-              taxonomy, price comps (mocked fetch, never real network), locale API + CLI, keyboard logic, CI workflow
+              taxonomy, price comps (mocked fetch, never real network), locale API + CLI, keyboard logic, CI workflow,
+              safe pacing (fake-timer scheduler/backoff/caps, queue + lock, detection heuristics, paced runs against the
+              local mock form: 429 backoff, CAPTCHA handover, uncertain outcomes, stop; pacing API)
 .github/      GitHub Actions CI (typecheck, test, build on Node 22 / 24)
 ```
 
@@ -452,7 +492,11 @@ Workspace layout (`.video-2-vinted/`, gitignored):
 sessions/<sessionId>/session.json     # items, frames, AI drafts, user edits, statuses, lister results, logs
 sessions/<sessionId>/frames/*.jpg     # kept frames: originals, *-proc.jpg processed variants, label-*.jpg crops
 sessions/<sessionId>/source.mp4       # only for uploaded videos (local-path ingests are referenced in place)
+sessions/<sessionId>/listing-queue.json  # safe-pacing queue: per-item listing state (absent until a browser run)
 batches/<batchId>.json                # multi-video batch records (per-video status and errors)
+pacing.json                           # your safe-pacing settings (only changed values)
+pacing-state.json                     # listings per day (daily cap)
+listing.lock                          # present while a browser listing run is active
 ```
 
 Exports and previews go to `exports/` (also gitignored): `exports/<sessionId>/<NN>-<slug>/` and `exports/<sessionId>/preview/`.
@@ -464,13 +508,15 @@ Exports and previews go to `exports/` (also gitignored): `exports/<sessionId>/<N
 Please read this honestly:
 
 - **Vinted's Terms of Service restrict automated access, bots and scraping.** Fully automated mass-posting can get your account limited or banned, and it hurts the marketplace. This project deliberately does **not** do that.
-- **Human-in-the-loop by design.** The default `assisted` mode only does what you'd do by hand: it opens *your own* logged-in browser, attaches the photos you approved and types the text you approved. **You** review every form, solve any CAPTCHA, and click Upload. It never auto-publishes, never bypasses CAPTCHAs or bot detection, and handles one item at a time at human pace.
+- **Human-in-the-loop by design.** The default `assisted` mode only does what you'd do by hand: it opens *your own* logged-in browser, attaches the photos you approved and types the text you approved. **You** review every form, handle any CAPTCHA, and click Upload (or approve that one listing). It never bypasses CAPTCHAs or bot detection, and handles one item at a time at [human pace](#safe-pacing), with caps and backoff.
+- **Auto-submit is opt-in and discouraged.** `--auto-submit` exists only as an explicit CLI flag, is off by default and is not offered in the review UI. Even then every delay, cap, backoff and CAPTCHA/verification handover applies. Vinted's terms discourage automation, so you carry the risk.
 - **Two gates.** Items must be explicitly `approved` in the review UI. The API *and* each lister refuse anything else, so nothing you haven't reviewed can be posted.
 - **Your login stays yours.** You log in manually in a real browser window. Cookies live only in your local browser profile (`~/.config/video-2-vinted/browser-profile`). The tool never sees or stores your password.
 - **No scraping for data.** The taxonomy and the price reference table are built-in, hand-made data. The tool never crawls Vinted for categories or prices. If you plug in an external price-comps service, make sure it gets its data legitimately.
 - **Accuracy is your responsibility.** AI drafts can be wrong about brands, sizes, materials or flaws. Check every listing. Misdescribed items lead to disputes.
 - **Vinted's markup changes.** Form selectors are best-effort with [ordered fallbacks](#selector-resilience), and anything that can't be filled is reported per field so you can do it by hand. If you prefer zero browser automation, use `export` or `preview` and upload manually.
-- **CAPTCHAs and bot checks are never bypassed.** If one shows up, the filler stops, fills nothing, and tells you to take over.
+- **CAPTCHAs and bot checks are never bypassed.** If one shows up (or a verification, 2FA or login page), the run pauses, tells you to handle it in the browser, and continues only after you confirm.
+- **No evasion.** Pacing exists to be gentle, not to look human to bot detection: no fingerprint spoofing, no stealth plugins, no hidden automation flags.
 - **Previews never touch Vinted.** `preview` / the 👁 Preview button only read your local workspace. The optional `--screenshot` fills a *local mock form* (not Vinted's markup) in a throw-away headless browser with all network requests blocked.
 
 If you're unsure whether your use complies with Vinted's terms in your country, use `export` mode.

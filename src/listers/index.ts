@@ -7,3 +7,7 @@ export * from "./run.js";
 export * from "./selectors.js";
 export * from "./preview.js";
 export * from "./fixture-form.js";
+export * from "./pacing.js";
+export * from "./queue.js";
+export * from "./detection.js";
+export { ListingRunController, idlePacingStatus, type ListingDecision, type HandoverRequest, type DecisionRequest } from "./controller.js";

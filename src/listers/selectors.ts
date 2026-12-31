@@ -1,4 +1,5 @@
 import type { Locator, Page } from "playwright-core";
+import { DEFAULT_CAPTCHA_SELECTORS } from "../types/pacing.js";
 
 /**
  * Resilient, ordered selector sets for Vinted's upload form.
@@ -108,7 +109,19 @@ export function saveDraftSelectors(): SelectorCandidate[] {
   ];
 }
 
-/** True if a button text looks like the final publish/upload button (which the tool must never click). */
+/**
+ * The final Upload/Publish button. Only ever clicked after the human explicitly approved that listing (queue UI /
+ * terminal `u`) or with the explicit `--auto-submit` CLI flag; matches are double-checked with `isPublishButtonText`.
+ */
+export function publishButtonSelectors(): SelectorCandidate[] {
+  return [
+    { strategy: "testid", description: 'data-testid="upload-form-save-button"', locate: (p) => p.getByTestId("upload-form-save-button") },
+    { strategy: "role", description: `role=button name ${PUBLISH_BUTTON_RE}`, locate: (p) => p.getByRole("button", { name: PUBLISH_BUTTON_RE }) },
+    { strategy: "text", description: `button text ${PUBLISH_BUTTON_RE}`, locate: (p) => p.locator("button", { hasText: PUBLISH_BUTTON_RE }) },
+  ];
+}
+
+/** True if a button text looks like the final publish/upload button (never clicked without explicit approval). */
 export function isPublishButtonText(text: string): boolean {
   return PUBLISH_BUTTON_RE.test(text) && !SAVE_DRAFT_RE.test(text);
 }
@@ -116,15 +129,7 @@ export function isPublishButtonText(text: string): boolean {
 export const LOGIN_HINTS = ['[data-testid="header--login-button"]', 'a[href*="/member/login"]', 'a[href*="member/signup"]'] as const;
 
 /** Signs of a CAPTCHA / bot check. The tool never tries to solve or bypass these; it stops and asks the human. */
-export const CAPTCHA_HINTS = [
-  'iframe[src*="captcha" i]',
-  'iframe[title*="captcha" i]',
-  'iframe[src*="datadome" i]',
-  'iframe[src*="challenges.cloudflare.com"]',
-  "#challenge-form",
-  '[id*="captcha" i]',
-  '[class*="captcha" i]',
-] as const;
+export const CAPTCHA_HINTS = DEFAULT_CAPTCHA_SELECTORS;
 
 export interface ResolvedSelector {
   locator: Locator;
